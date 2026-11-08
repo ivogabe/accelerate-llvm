@@ -8,7 +8,7 @@
 
 module Data.Array.Accelerate.LLVM.Metal.Execute () where
 
-import Control.Concurrent.MVar (putMVar, readMVar)
+import Control.Concurrent.MVar (putMVar, readMVar, newEmptyMVar)
 import Control.Monad (forM_, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Word (Word32)
@@ -24,7 +24,7 @@ import Data.Array.Accelerate.AST.LeftHandSide
   ( LeftHandSide(..), lhsToTupR )
 import Data.Array.Accelerate.AST.Schedule (IOFun)
 import Data.Array.Accelerate.AST.Schedule.Uniform
-  ( UniformScheduleFun(..), UniformSchedule, Effect(..), UniformSchedule' (..) )
+  ( UniformScheduleFun(..), UniformSchedule, Effect(..), UniformSchedule' (..), InputOutputR (..), Output, PrimBool, OutputRef )
 import Data.Array.Accelerate.AST.Var (Var(..))
 
 import Data.Array.Accelerate.LLVM.Metal.Array.Data (MetalBuffer(..), withBuffer)
@@ -44,6 +44,7 @@ import qualified Data.Array.Accelerate.LLVM.Metal.Array.Prim as Buffer
 import Foreign.Marshal.Utils (fillBytes)
 import Control.Monad.Reader (asks)
 import Data.Array.Accelerate.LLVM.Metal.Target (Metal(metalContext))
+import Data.Array.Accelerate.Representation.Type (Distribute)
 
 instance Execute UniformScheduleFun MetalKernel where
   data Linked UniformScheduleFun MetalKernel t =
@@ -81,8 +82,8 @@ execute env = \case
   Spawn SplitDefault l r -> do
     spawnPar (execute env l)
     execute env r
-  _ ->
-    unsupported "schedule loop execution is not implemented"
+  Awhile io step initial next -> executeAwhile env io step (prjVars initial env) next
+  AwhileSeq io step initial next -> executeAwhileSeq env io step (prjVars initial env) next
 
 executeEffect :: Gamma env -> Effect MetalKernel env -> Par ()
 executeEffect env = \case
@@ -153,3 +154,75 @@ launch kernel args locks resrs count
               status <- FFI.runKernel ctx pipe argBfr locksBfr (fromIntegral count) resrArr (fromIntegral resrCnt) err 1024
               when (status /= 0) $ peekCString err >>= internalError string
 
+
+executeAwhile
+  :: Gamma env
+  -> InputOutputR input output
+  -> UniformScheduleFun MetalKernel env (input -> Output PrimBool -> output -> ())
+  -> Distribute Value input
+  -> UniformSchedule MetalKernel env
+  -> Par ()
+executeAwhile env io step input next = do
+  -- Set up the output variables for this iteration (and the input for the next)
+  eventVar <- liftIO newEmptyMVar
+  mvar <- liftIO newEmptyMVar
+  (output, nextInput) <- bindAwhileIO io
+
+  -- Check condition when it is available
+  spawnPar $ do
+    liftIO $ readMVar eventVar
+    condition <- liftIO $ readMVar mvar
+    case condition of
+      ValueScalar _ c
+        | c == 1 -> executeAwhile env io step nextInput next
+        | otherwise -> execute env next
+
+  -- Execute a step
+  executeTernaryFun env step input (ValueSignalResolver eventVar, ValueOutputRef (putMVar mvar)) output
+
+executeAwhileSeq
+  :: Gamma env
+  -> InputOutputR input output
+  -> UniformScheduleFun MetalKernel env (input -> OutputRef PrimBool -> output -> ())
+  -> Distribute Value input
+  -> UniformSchedule MetalKernel env
+  -> Par ()
+executeAwhileSeq env io step input next = do
+  -- Set up the output variables for this iteration (and the input for the next)
+  mvar <- liftIO newEmptyMVar
+  (output, nextInput) <- bindAwhileIO io
+
+  -- Execute a step
+  executeTernaryFun env step input (ValueOutputRef (putMVar mvar)) output
+
+  -- Check condition
+  condition <- liftIO $ readMVar mvar
+  case condition of
+    ValueScalar _ c
+      | c == 1 -> executeAwhileSeq env io step nextInput next
+      | otherwise -> execute env next
+
+executeTernaryFun :: Gamma env -> UniformScheduleFun MetalKernel env (a -> b -> c -> ()) -> Distribute Value a -> Distribute Value b -> Distribute Value c -> Par ()
+executeTernaryFun env (Slam lhs1 (Slam lhs2 f)) a b = executeBinaryFun env (Slam (LeftHandSidePair lhs1 lhs2) f) (a, b)
+
+executeBinaryFun :: Gamma env -> UniformScheduleFun MetalKernel env (a -> b -> ()) -> Distribute Value a -> Distribute Value b -> Par ()
+executeBinaryFun env (Slam lhs1 (Slam lhs2 f)) a b = executeUnaryFun env (Slam (LeftHandSidePair lhs1 lhs2) f) (a, b)
+
+executeUnaryFun :: Gamma env -> UniformScheduleFun MetalKernel env (s -> ()) -> Distribute Value s -> Par ()
+executeUnaryFun env (Slam lhs (Sbody body)) arguments =
+  let env' = push' env (lhs, arguments)
+  in execute env' body
+
+bindAwhileIO :: InputOutputR input output -> Par (Distribute Value output, Distribute Value input)
+bindAwhileIO InputOutputRsignal = do
+  eventVar <- liftIO newEmptyMVar
+  return (ValueSignalResolver eventVar, ValueSignal eventVar)
+bindAwhileIO (InputOutputRref _) = do
+  mvar <- liftIO newEmptyMVar
+  return (ValueOutputRef (putMVar mvar), ValueRef mvar)
+bindAwhileIO (InputOutputRpair io1 io2) = do
+  (output1, input1) <- bindAwhileIO io1
+  (output2, input2) <- bindAwhileIO io2
+  return ((output1, output2), (input1, input2))
+bindAwhileIO InputOutputRunit =
+  return ((), ())
