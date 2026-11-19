@@ -37,7 +37,10 @@ library
         Data.Array.Accelerate.LLVM.Metal.Compile.Cache
         Data.Array.Accelerate.LLVM.Metal.CodeGen
         Data.Array.Accelerate.LLVM.Metal.CodeGen.Base
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Fold
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Loop
         Data.Array.Accelerate.LLVM.Metal.CodeGen.Permute
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd
         Data.Array.Accelerate.LLVM.Metal.Compile
         Data.Array.Accelerate.LLVM.Metal.Kernel
         Data.Array.Accelerate.LLVM.Metal.Link

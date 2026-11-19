@@ -108,14 +108,16 @@ foreign import ccall safe "acc_metal_buffer_gpu_address"
 
 foreign import ccall safe "acc_metal_run_kernel"
   runKernel
-    :: Ptr RawContext
-    -> Ptr RawPipeline
-    -> Ptr RawBuffer
-    -> Ptr RawBuffer
-    -> Word32
-    -> Ptr (Ptr RawBuffer)
-    -> CSize
-    -> CString
-    -> CSize
+    :: Ptr RawContext      -- context
+    -> Ptr RawPipeline     -- pipeline
+    -> Ptr RawBuffer       -- arguments
+    -> Ptr RawBuffer       -- locks
+    -> Ptr RawBuffer       -- memory
+    -> Word32              -- thread count
+    -> Word32              -- threadgroup count (0 = metal chooses)
+    -> Ptr (Ptr RawBuffer) -- resources
+    -> CSize               -- resource count
+    -> CString             -- error
+    -> CSize               -- error size
     -> IO CInt
 

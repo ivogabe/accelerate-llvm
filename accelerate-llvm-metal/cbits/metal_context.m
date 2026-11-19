@@ -217,7 +217,8 @@ int acc_metal_buffer_gpu_address(void *buffer_pointer, uint64_t *address,
 
 int acc_metal_run_kernel(void *context_pointer, void *pipeline_pointer,
                          void *arguments_pointer, void *locks_pointer,
-                         uint32_t thread_count, void *const *resources,
+                         void *memory_pointer, uint32_t thread_count,
+                         uint32_t threadgroup_count, void *const *resources,
                          size_t resource_count, char *error,
                          size_t error_size) {
   if (thread_count == 0)
@@ -229,6 +230,7 @@ int acc_metal_run_kernel(void *context_pointer, void *pipeline_pointer,
         (__bridge id<MTLComputePipelineState>)pipeline_pointer;
     id<MTLBuffer> arguments = (__bridge id<MTLBuffer>)arguments_pointer;
     id<MTLBuffer> locks = (__bridge id<MTLBuffer>)locks_pointer;
+    id<MTLBuffer> memory = (__bridge id<MTLBuffer>)memory_pointer;
 
     if (!context || !pipeline || !arguments || !locks ||
         (resource_count != 0 && !resources)) {
@@ -237,7 +239,8 @@ int acc_metal_run_kernel(void *context_pointer, void *pipeline_pointer,
     }
 
     if (pipeline.device != context.device ||
-        arguments.device != context.device || locks.device != context.device) {
+        arguments.device != context.device || locks.device != context.device ||
+        (memory && memory.device != context.device)) {
       snprintf(error, error_size, "Metal device mismatch");
       return 1;
     }
@@ -252,8 +255,11 @@ int acc_metal_run_kernel(void *context_pointer, void *pipeline_pointer,
       }
     }
 
-    NSUInteger width = MIN(pipeline.threadExecutionWidth,
-                           pipeline.maxTotalThreadsPerThreadgroup);
+    NSUInteger width =
+        threadgroup_count == 0
+            ? MIN(pipeline.threadExecutionWidth,
+                  pipeline.maxTotalThreadsPerThreadgroup)
+            : threadgroup_count; // abide by the requested threadgroup count
 
     if (width == 0) {
       snprintf(error, error_size, "Invalid pipeline threadgroup size");
@@ -275,6 +281,7 @@ int acc_metal_run_kernel(void *context_pointer, void *pipeline_pointer,
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:arguments offset:0 atIndex:0];
     [encoder setBuffer:locks offset:0 atIndex:1];
+    [encoder setBuffer:memory offset:0 atIndex:2];
 
     // Conservitavely declare both reads and writes for now
     for (size_t i = 0; i < resource_count; ++i) {

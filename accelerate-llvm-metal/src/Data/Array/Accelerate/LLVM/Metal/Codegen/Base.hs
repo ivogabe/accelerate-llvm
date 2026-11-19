@@ -3,12 +3,9 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE TypeApplications #-}
 
-module Data.Array.Accelerate.LLVM.Metal.CodeGen.Base
-  ( codeGenKernel
-  -- , Header
-  , KernelType
-  ) where
+module Data.Array.Accelerate.LLVM.Metal.CodeGen.Base where
 
 import Data.Array.Accelerate.LLVM.Metal.Target (Metal)
 import Data.Array.Accelerate.LLVM.CodeGen.Monad
@@ -28,7 +25,21 @@ import qualified Data.Array.Accelerate.LLVM.Internal.LLVMPretty     as LP
 import Data.String
 import Data.Maybe
 import Prelude                                                      as P
+import Data.Array.Accelerate.LLVM.CodeGen.Arithmetic                as A
 import Data.Array.Accelerate.LLVM.CodeGen.Environment
+import Data.Array.Accelerate.LLVM.CodeGen.IR (Operands (..))
+import Data.Array.Accelerate.LLVM.CodeGen.Base
+import LLVM.AST.Type.Operand
+import Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd (simdFirst)
+import LLVM.AST.Type.Instruction.Volatile
+import Data.Array.Accelerate.LLVM.CodeGen.Sugar
+import Data.Array.Accelerate.Representation.Type
+import Data.Array.Accelerate.Analysis.Match
+import LLVM.AST.Type.Name
+import LLVM.AST.Type.GetElementPtr
+import Data.Array.Accelerate.Representation.Elt
+import qualified Data.Array.Accelerate.LLVM.CodeGen.Constant as A
+import Data.Bits
 
 -- -- The struct passed as argument to a call contains:
 -- --  * work_function: ptr
@@ -70,7 +81,23 @@ type KernelType env
   -- ulong for all OSes that support Metal 2.4 and later, or T can be float for all OSes that
   -- support Metal 3 and later.
   -> Ptr Word32
-  -- thread index
+  -- Ptr to kernel memory
+  -> Ptr Word8
+  -- air.thread_position_in_grid, called tpig
+  -> Word32
+  -- air.thread_index_in_simdgroup, called tidxitg
+  -> Word32
+  -- air.simdgroup_index_in_threadgroup, called smdgidxitg
+  -> Word32
+  -- air.threads_per_simdgroup, called tpsmdg
+  -> Word32
+  -- air.threads_per_simdgroup, called tptg
+  -> Word32
+  -- air.threads_per_grid, called tpg
+  -> Word32
+  -- air.simdgroups_per_threadgroup, called smdgptg
+  -> Word32
+  -- air.threadgroups_per_grid
   -> Word32
   -> ()
 
@@ -128,7 +155,6 @@ codeGenKernel name args body metadata =
     -- !8 = !{i32 7, !"air.max_samplers", i32 16}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "air.max_samplers"), Just (int2metadata 18)]
 
-
     pure result
   where
     declare :: GlobalFunction f
@@ -138,3 +164,185 @@ codeGenKernel name args body metadata =
 
     int2metadata = MetadataConstantOperand . ScalarConstant scalarTypeInt32
 
+-- Simple local reference helper
+lr :: Name Word32 -> CodeGen Metal (Operands Word32)
+lr = pure . OP_Word32 . LocalReference (PrimType primType)
+
+threadPosInGrid, threadIdxInSimdgroup, simdgroupIdxInThreadgroup, threadsPerSimdgroup, threadsPerThreadgroup, threadsPerGrid, simdgroupsPerThreadgroup, threadgroupsPerGrid :: CodeGen Metal (Operands Word32)
+threadPosInGrid           = lr "tpig"
+threadIdxInSimdgroup      = lr "tidxitg"
+simdgroupIdxInThreadgroup = lr "smdgidxitg"
+threadsPerSimdgroup       = lr "tpsmdg"
+threadsPerThreadgroup     = lr "tptg"
+threadsPerGrid            = lr "tpg"
+simdgroupsPerThreadgroup  = lr "smdgptg"
+threadgroupsPerGrid       = lr "threadgroups_per_grid"
+
+-- perWarp' :: TypeR e -> CodeGen Metal (Operands e) -> CodeGen Metal (Operands e)
+-- perWarp' tp action = do
+--   lane <- threadIdxInSimdgroup
+--   value <- A.ifThenElse
+--     (tp, A.eq singleType lane (liftInt32 0))
+--     action
+--     (return $ A.undefs tp)
+--   __broadcast tp Nothing value
+
+-- Executes code in only one simd group per threadblock
+simdgroupPerThreadBlock :: CodeGen Metal () -> CodeGen Metal ()
+simdgroupPerThreadBlock action = do
+  id' <- simdgroupIdxInThreadgroup
+  when (A.eq singleType id' (liftWord32 0)) action
+
+-- Executes code only once per simdgroup (instead of once per thread)
+perSimdgroup :: CodeGen Metal () -> CodeGen Metal ()
+perSimdgroup = A.when simdFirst
+
+-- Executes code only once per thread block (instead of once per thread)
+perThreadBlock :: CodeGen Metal () -> CodeGen Metal ()
+perThreadBlock = simdgroupPerThreadBlock <$> A.when simdFirst
+
+-- Shared memory
+-- -------------
+
+sharedMemAddrSpace :: AddrSpace
+sharedMemAddrSpace = AddrSpace 3
+
+sharedMemVolatility :: Volatility
+sharedMemVolatility = Volatile
+
+staticSharedMem
+    :: ScalarType e
+    -> Word64
+    -> CodeGen Metal (Operand (Ptr (SizedArray (BufferEltR e))))
+staticSharedMem tp n = do
+  name <- freshGlobalName
+  let tp' = bufferEltR tp
+  let arrayTp = ArrayPrimType n tp'
+  let ptrArrayTp = PrimType (PtrPrimType arrayTp sharedMemAddrSpace)
+  let sm = ConstantOperand $ GlobalReference ptrArrayTp name
+
+  declareGlobalVar $ LP.Global
+    { LP.globalSym = nameToPrettyS name
+    , LP.globalAttrs = LP.GlobalAttrs
+        { LP.gaLinkage = Just LP.Internal
+        , LP.gaVisibility = Nothing
+        , LP.gaAddrSpace = sharedMemAddrSpace
+        , LP.gaConstant = False }
+    , LP.globalType = downcast arrayTp
+    , LP.globalValue = Just LP.ValUndef
+    , LP.globalAlign = Just (4 `P.max` P.snd (primSizeAlignment tp'))
+    , LP.globalMetadata = mempty
+    }
+
+  return sm
+
+staticSharedMemSingle
+    :: ScalarType e
+    -> CodeGen Metal (Operand (Ptr (BufferEltR e)))
+staticSharedMemSingle tp = ptrCastUnSizedArray <$> staticSharedMem tp 1
+
+staticSharedMemTuple
+  :: forall e.
+     TypeR e
+  -> Word64
+  -> CodeGen Metal (TupR Operand (Distribute Ptr (Distribute SizedArray (BufferEltR e))))
+staticSharedMemTuple tp n = case tp of
+  TupRunit -> return TupRunit
+  TupRpair t1 t2 -> TupRpair <$> staticSharedMemTuple t1 n <*> staticSharedMemTuple t2 n
+  TupRsingle t
+    | t' <- bufferEltR t
+    , Refl <- reprIsSingle @PrimType @(BufferEltR e) @Ptr t'
+    , Refl <- reprIsSingle @PrimType @(BufferEltR e) @SizedArray t' ->
+      TupRsingle <$> staticSharedMem t n
+
+staticSharedMemTupleSingle
+  :: forall e.
+     TypeR e
+  -> CodeGen Metal (TupR Operand (Distribute Ptr (BufferEltR e)))
+staticSharedMemTupleSingle tp = case tp of
+  TupRunit -> return TupRunit
+  TupRpair t1 t2 -> TupRpair <$> staticSharedMemTupleSingle t1 <*> staticSharedMemTupleSingle t2
+  TupRsingle t
+    | t' <- bufferEltR t
+    , Refl <- reprIsSingle @PrimType @(BufferEltR e) @Ptr t' ->
+      TupRsingle <$> staticSharedMemSingle t
+--
+-- -- External declaration in shared memory address space. This must be declared in
+-- -- order to access memory allocated dynamically by the CUDA driver. This results
+-- -- in the following global declaration:
+-- --
+-- -- > @__shared__ = external addrspace(3) global [0 x i8]
+-- --
+initialiseDynamicSharedMemory :: CodeGen Metal (Operand (Ptr Int8))
+initialiseDynamicSharedMemory = do
+  declareGlobalVar $ LP.Global
+    { LP.globalSym = LP.Symbol "__shared__"
+    , LP.globalAttrs = LP.GlobalAttrs
+        { LP.gaLinkage = Just LP.External
+        , LP.gaVisibility = Nothing
+        , LP.gaAddrSpace = sharedMemAddrSpace
+        , LP.gaConstant = False }
+    , LP.globalType = LP.Array 0 (LP.PrimType (LP.Integer 8))
+    , LP.globalValue = Nothing
+    , LP.globalAlign = Nothing
+    , LP.globalMetadata = mempty
+    }
+  return $ ConstantOperand
+    $ ConstantGetElementPtr (GEP (GlobalReference (PrimType (PtrPrimType (ArrayPrimType 0 $ ScalarPrimType scalarType) sharedMemAddrSpace)) "__shared__")
+                                 (ScalarConstant (scalarType @Int32) 0)
+                                 (GEPArray (ScalarConstant (scalarType @Int32) 0) GEPEmpty))
+
+sharedMemorySizeAdd
+  :: TypeR e
+  -> Int -- number of array elements
+  -> Int -- #bytes of shared memory the have already been allocated
+  -> Int
+sharedMemorySizeAdd tp n i = case tp of
+  TupRunit -> i
+  TupRpair t2 t1 ->
+    -- First handle the second element of the tuple, then the first,
+    -- to match the behaviour of dynamicSharedMem
+    sharedMemorySizeAdd t2 n $ sharedMemorySizeAdd t1 n i
+  TupRsingle t ->
+    let
+      bytes = scalarTypeSize t
+      -- Align 'i' to the alignment of t
+      aligned = alignToInt (scalarTypeAlignment t) i
+    in
+      aligned + bytes * n
+
+-- Declare a new dynamically allocated array in the __shared__ memory space
+-- with enough space to contain the given number of elements.
+--
+-- dynamicSharedMem
+--     :: forall e.
+--        IRBufferScope
+--     -> ScalarType e
+--     -> Operands Int32 -- number of array elements
+--     -> Operands Int32 -- #bytes of shared memory that have already been allocated
+--     -> CodeGen Metal (Operands Int32, IRBuffer e)
+-- dynamicSharedMem scope tp n offset = do
+--   smem <- initialiseDynamicSharedMemory
+--   let tpSize = P.fromIntegral $ scalarTypeSize tp
+--   -- Align 'offset' to compute start offset & pointer
+--   OP_Int32 start <- alignTo tpSize offset
+--   startPtr <- instr' $ GetElementPtr (GEP1 smem start)
+--   startPtr' <- instr' $ PtrCast (PtrPrimType (bufferEltR tp) sharedMemAddrSpace) startPtr
+--   -- Compute allocated size and end of this allocation
+--   size' <- A.mul numType n $ OP_Int32 $ A.integral TypeInt32 tpSize
+--   end <- A.add numType (OP_Int32 start) size'
+--   -- Construct the buffer
+--   let buffer = IRBuffer startPtr' sharedMemAddrSpace sharedMemVolatility scope Nothing
+--   return (end, buffer) 
+
+-- Align 'ptr' to the given alignment.
+-- Assumes 'align' is a power of 2.
+alignTo :: Int32 -> Operands Int32 -> CodeGen Metal (Operands Int32)
+alignTo align ptr = do
+  x <- A.add numType ptr $ OP_Int32 $ A.integral TypeInt32 $ align - 1
+  A.band TypeInt32 x $ OP_Int32 $ A.integral TypeInt32 $ Data.Bits.complement $ align - 1
+
+-- Align 'ptr' to the given alignment.
+-- Assumes 'align' is a power of 2.
+alignToInt :: Int -> Int -> Int
+alignToInt align ptr = (ptr + align - 1) .&. Data.Bits.complement (align - 1)

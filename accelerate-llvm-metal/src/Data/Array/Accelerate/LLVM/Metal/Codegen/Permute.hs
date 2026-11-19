@@ -7,6 +7,7 @@ module Data.Array.Accelerate.LLVM.Metal.CodeGen.Permute
 
 import Data.Array.Accelerate.LLVM.CodeGen.IR
 import Data.Array.Accelerate.LLVM.Metal.Target (Metal)
+import Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd (simdAny)
 import Data.Array.Accelerate.LLVM.CodeGen.Monad
 import qualified Data.Array.Accelerate.LLVM.CodeGen.Arithmetic as A
 import Data.Array.Accelerate.Type
@@ -14,8 +15,6 @@ import LLVM.AST.Type.Operand (Operand(LocalReference))
 import LLVM.AST.Type.Representation
 import LLVM.AST.Type.Instruction
 import LLVM.AST.Type.GetElementPtr
-import LLVM.AST.Type.Function (Function(..), Arguments(..), FunctionAttribute(..))
-import Data.Array.Accelerate.LLVM.CodeGen.Base (call)
 import Data.Array.Accelerate.LLVM.CodeGen.Constant (boolean)
 import LLVM.AST.Type.Instruction.Atomic
 import LLVM.AST.Type.Instruction.RMW
@@ -95,11 +94,3 @@ atomically idx action = do
 
   setBlock exit
   return ()
-
--- This function returns true if at least one active thread evaluates expr to true.
--- In this case, expr = !done
--- The language specs defines simd_any in Table 6.14.
-simdAny :: Operands Bool -> CodeGen Metal (Operands Bool)
-simdAny (OP_Bool p) = call (Lam BoolPrimType "expr" $ Body (PrimType BoolPrimType) Nothing "air.simd_any")
-  (ArgumentsCons p [] ArgumentsNil)
-  [NoUnwind, Convergent]

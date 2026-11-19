@@ -1,0 +1,219 @@
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE TypeOperators #-}
+
+module Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd
+  ( simdFirst
+  , simdAny
+  , simdBroadcastFirst
+  , simdgroupBarrier
+  , threadGroupBarrier
+
+  , ShuffleOp(..)
+  , simdShuffle
+  , simdShuffleIdx
+  , simdShuffleUp   
+  , simdShuffleDown 
+  , simdShuffleXOR  
+  ) where
+
+import Data.Array.Accelerate.LLVM.Metal.Target (Metal)
+import Data.Array.Accelerate.LLVM.CodeGen.Monad
+import LLVM.AST.Type.Function
+import LLVM.AST.Type.Representation
+import Data.Maybe
+import Prelude as P
+import Data.Array.Accelerate.LLVM.CodeGen.IR (Operands (..), IROP (..))
+import Data.Array.Accelerate.LLVM.CodeGen.Base
+import Data.Array.Accelerate.Representation.Type (TypeR, TupR (..))
+import Data.Type.Equality ((:~:)(Refl))
+import Control.Monad
+import qualified Data.Array.Accelerate.LLVM.CodeGen.Constant as C
+import qualified Data.Array.Accelerate.LLVM.CodeGen.Arithmetic as A
+import Data.Array.Accelerate.Error
+import LLVM.AST.Type.Operand
+import Data.Primitive.Vec
+
+-- | Below functions can be found as described in MSL language specs 6.10.2: SIMD-Group Functions
+--
+-- In the specs is stated that the following types are allowed:
+-- the functions use the placeholder T to represent a scalar or vector of any integer or floating-point
+-- type, except:
+-- • bool
+-- • bfloat
+-- • long
+-- • ulong
+-- • void
+-- • size_t
+-- • ptrdiff_t
+--
+-- TODO: not sure how  to ignore these types
+
+-- | Returns true if the current thread is the first
+--  active thread — the active thread with the
+--  smallest index — in the current SIMD-group; otherwise, false.
+--  The language specs defines simd_any in Table 6.14.
+simdFirst :: CodeGen Metal (Operands Bool)
+simdFirst = call (Body (PrimType BoolPrimType) Nothing "air.simd_is_first")
+  ArgumentsNil
+  [NoUnwind, Convergent]
+
+-- | This function returns true if at least one active thread evaluates expr to true.
+--   The language specs defines simd_any in Table 6.14.
+simdAny :: Operands Bool -> CodeGen Metal (Operands Bool)
+simdAny (OP_Bool p) = call (Lam BoolPrimType "expr" $ Body (PrimType BoolPrimType) Nothing "air.simd_any")
+  (ArgumentsCons p [] ArgumentsNil)
+  [NoUnwind, Convergent]
+
+-- | Broadcasts data from the first active thread
+--  (the active thread with the smallest index)
+--  in the SIMD-group to all active threads.
+simdBroadcastFirst :: TypeR a -> Operands a -> CodeGen Metal (Operands a)
+simdBroadcastFirst TupRunit OP_Unit = pure OP_Unit
+simdBroadcastFirst (TupRpair ta tb) (OP_Pair oa ob) = OP_Pair <$> simdBroadcastFirst ta oa <*> simdBroadcastFirst tb ob
+simdBroadcastFirst (TupRsingle t) a
+  | Refl <- scalarTypeIsResult t =
+    call (Lam (ScalarPrimType t) "expr" $ Body (PrimType (ScalarPrimType t)) Nothing "air.simd_broadcast_first")
+      (ArgumentsCons (op t a) [] ArgumentsNil)
+      [NoUnwind, Convergent]
+
+-- | All threads in a SIMD-group executing the
+--  kernel, fragment, mesh, or object need to
+--  execute this function before any thread can
+--  continue execution beyond the
+--  simdgroup_barrier.
+--  
+--  When generating the LLVM code for:
+--    simdgroup_barrier(mem_flags::mem_threadgroup);
+--  it emits:
+--    tail call void @air.simdgroup.barrier(i32 2, i32 4)
+simdgroupBarrier :: CodeGen Metal ()
+simdgroupBarrier = void $ call (Lam primType "flags" $ Lam primType "scope" $ Body VoidType (Just Tail) "air.simdgroup.barrier")
+  (ArgumentsCons (C.integral TypeInt32 2) [] $ ArgumentsCons (C.integral TypeInt32 4) [] ArgumentsNil)
+  [NoUnwind, Convergent]
+
+-- | All threads in a threadgroup executing the
+--  kernel, fragment, mesh, or object need to
+--  execute this function before any thread can
+--  continue execution beyond the threadgroup_barrier.
+--  When generating the LLVM code for:
+--    threadgroup_barrier(mem_flags::mem_threadgroup);
+--  it emits:
+--    tail call void @air.wg.barrier(i32 2, i32 1)
+-- TODO: move this to a different file
+threadGroupBarrier :: CodeGen Metal ()
+threadGroupBarrier = void $ call (Lam primType "flags" $ Lam primType "scope" $ Body VoidType (Just Tail) "air.wg.barrier")
+  (ArgumentsCons (C.integral TypeInt32 2) [] $ ArgumentsCons (C.integral TypeInt32 1) [] ArgumentsNil)
+  [NoUnwind, Convergent]
+
+data ShuffleOp
+  = Idx  -- air.simd_shuffle
+  | Up   -- air.simd_shuffle_up
+  | Down -- air.simd_shuffle_down
+  | XOR  -- air.simd_shuffle_xor
+
+simdShuffleIdx, simdShuffleUp, simdShuffleDown, simdShuffleXOR :: TypeR a -> Operands a -> Operands Word32 -> CodeGen Metal (Operands a)
+simdShuffleIdx  = simdShuffle Idx
+simdShuffleUp   = simdShuffle Up
+simdShuffleDown = simdShuffle Down
+simdShuffleXOR  = simdShuffle XOR
+
+simdShuffle
+  :: ShuffleOp
+  -> TypeR a
+  -> Operands a
+  -> Operands Word32
+  -> CodeGen Metal (Operands a)
+simdShuffle sop tR val delta = go tR val
+  where
+    delta' :: CodeGen Metal (Operand Word16)
+    delta' = op integralType <$> A.fromIntegral TypeWord32 numType delta
+
+    go :: TypeR s -> Operands s -> CodeGen Metal (Operands s)
+    go TupRunit         OP_Unit       = return OP_Unit
+    go (TupRpair aR bR) (OP_Pair a b) = OP_Pair <$> go aR a <*> go bR b
+    go (TupRsingle t)   a             = scalar t a
+
+    scalar :: ScalarType s -> Operands s -> CodeGen Metal (Operands s)
+    scalar (SingleScalarType t) = single t
+    scalar (VectorScalarType t) = vector t
+
+    single :: SingleType s -> Operands s -> CodeGen Metal (Operands s)
+    single (NumSingleType t) = num t
+
+    vector :: forall n s. VectorType (Vec n s) -> Operands (Vec n s) -> CodeGen Metal (Operands (Vec n s))
+    vector = internalError "vector type for simdShuffle not implemented yet"
+
+    num :: NumType s -> Operands s -> CodeGen Metal (Operands s)
+    num (IntegralNumType t) = integral t
+    num (FloatingNumType t) = floating t
+
+    integral :: forall s. IntegralType s -> Operands s -> CodeGen Metal (Operands s)
+    integral TypeInt32 a = do
+      d <- delta' 
+      shuffleOp sop ShuffleInt32 d a
+    integral _ _ = internalError "integral types other than int32 for simd shuffle are not implemented yet"
+    -- integral t         a
+    --   | IntegralDict <- integralDict t
+    --   = case finiteBitSize (undefined::s) of
+    --       64 -> do
+    --         let ta = SingleScalarType (NumSingleType (IntegralNumType t))
+    --             tb = scalarType @(Vec 2 Int32)
+    --         --
+    --         b <- A.bitcast ta tb a
+    --         c <- vector (VectorType 2 singleType) b
+    --         A.bitcast tb ta c
+    --
+    --       _  -> do
+    --         b <- A.fromIntegral t (numType @Int32) a
+    --         c <- integral integralType b
+    --         A.fromIntegral integralType (IntegralNumType t) c
+
+    floating :: FloatingType s -> Operands s -> CodeGen Metal (Operands s)
+    floating TypeFloat  a =  do 
+      d <-  delta' 
+      shuffleOp sop ShuffleFloat d a
+    floating TypeDouble _ = internalError "How did you get here? Double is not supported in Metal Backend"
+    floating TypeHalf   a = do
+      b <- A.bitcast scalarType (scalarType @Int16) a
+      c <- integral integralType b
+      A.bitcast scalarType (scalarType @Half) c
+
+data ShuffleType a where
+  ShuffleInt32 :: ShuffleType Int32
+  ShuffleFloat :: ShuffleType Float
+
+shuffleOp
+    :: forall a.
+       ShuffleOp
+    -> ShuffleType a
+    -> Operand Word16
+    -> Operands a                 -- value to give
+    -> CodeGen Metal (Operands a) -- value received
+shuffleOp sop t delta val
+  | Refl <- result t = do
+  let
+      asm   = "air.simd_shuffle"
+           <> case sop of
+                Idx  -> "."
+                Up   -> "_up."
+                Down -> "_down."
+                XOR  -> "_xor."
+           <> case t of
+                ShuffleInt32 -> "s.i32"
+                ShuffleFloat -> "f32"
+
+      t_val = case t of
+                ShuffleInt32 -> primType :: PrimType Int32
+                ShuffleFloat -> primType :: PrimType Float
+  call
+    (lamUnnamed t_val $ lamUnnamed primType $ Body (PrimType t_val) (Just Tail) asm)
+    (ArgumentsCons (op t_val val) [] $ ArgumentsCons delta [] ArgumentsNil)
+    [Convergent, NoUnwind, InaccessibleMemOnly]
+  where
+    result :: ShuffleType a -> a :~: Result a
+    result ShuffleFloat = Refl
+    result ShuffleInt32 = Refl

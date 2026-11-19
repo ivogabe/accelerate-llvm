@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 module Data.Array.Accelerate.LLVM.Metal.Compile
   ( compile
   , ObjectR(..)
@@ -21,6 +22,8 @@ import qualified Data.Array.Accelerate.LLVM.Internal.LLVMPretty.PP  as P
 import qualified Text.PrettyPrint                                   as P ( render )
 import Control.Monad.IO.Class (liftIO)
 import System.Directory (renameFile)
+import Data.Array.Accelerate.Backend
+import Control.DeepSeq
 
 data ObjectR f = ObjectR
   { objId   :: !UID
@@ -38,7 +41,7 @@ compile uid name module' = do
       source = P.render (P.ppLLVM llvmVer (P.ppModule ast))
 
   liftIO $ do
-    -- writeFile "/tmp/accelerate-generated.ll" source
+    -- writeFile ("/tmp/accelerate-generated" ++ show uid ++ ".ll") source
     withTempDirectory (takeDirectory libraryPath) "metal-build-" $ \dir -> do
       let llvmFile = dir </> "kernel.ll"
           airFile  = dir </> "kernel.air"
@@ -65,3 +68,6 @@ execXcrun args = do
       ++ "\nran xcrun " ++ unwords args
       ++ "\n" ++ output
       ++ "\n" ++ errors
+
+instance NFData' ObjectR where
+  rnf' (ObjectR uid sym path) = uid `seq` sym `seq` rnf path

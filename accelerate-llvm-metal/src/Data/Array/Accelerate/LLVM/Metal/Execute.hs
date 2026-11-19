@@ -3,6 +3,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE OverloadedStrings #-}
 
 {-# OPTIONS_GHC -Wno-orphans #-}
 
@@ -21,19 +22,19 @@ import Foreign.Ptr (Ptr)
 import Data.Array.Accelerate.AST.Idx (Idx)
 import Data.Array.Accelerate.AST.Execute (Execute(..))
 import Data.Array.Accelerate.AST.LeftHandSide
-  ( LeftHandSide(..), lhsToTupR )
+  ( LeftHandSide(..), lhsToTupR, Exists (..) )
 import Data.Array.Accelerate.AST.Schedule (IOFun)
 import Data.Array.Accelerate.AST.Schedule.Uniform
   ( UniformScheduleFun(..), UniformSchedule, Effect(..), UniformSchedule' (..), InputOutputR (..), Output, PrimBool, OutputRef )
 import Data.Array.Accelerate.AST.Var (Var(..))
 
-import Data.Array.Accelerate.LLVM.Metal.Array.Data (MetalBuffer(..), withBuffer)
-import Data.Array.Accelerate.LLVM.Metal.Context (withContext)
+import Data.Array.Accelerate.LLVM.Metal.Array.Data (MetalBuffer(..), withBuffer, withOptionalBuffer)
+import Data.Array.Accelerate.LLVM.Metal.Context (withContext, Context)
 import Data.Array.Accelerate.LLVM.Metal.FFI (RawBuffer)
 import qualified Data.Array.Accelerate.LLVM.Metal.FFI as FFI
 import Data.Array.Accelerate.LLVM.Metal.Link.Object (KernelObject(..), withKernelObject)
 import Data.Array.Accelerate.LLVM.Metal.State (evalMetal, defaultTarget)
-import Data.Array.Accelerate.LLVM.Metal.Kernel (MetalKernel(..))
+import Data.Array.Accelerate.LLVM.Metal.Kernel (MetalKernel(..), MetalKernelPhase (..))
 import Data.Array.Accelerate.LLVM.Metal.Execute.Environment
 import Data.Array.Accelerate.LLVM.Metal.Execute.Binding (executeBinding)
 import Data.Array.Accelerate.LLVM.Metal.Execute.Marshal (baseToValues, MarshalledKernel(..), marshalKernel, withKernelArguments)
@@ -45,6 +46,7 @@ import Foreign.Marshal.Utils (fillBytes)
 import Control.Monad.Reader (asks)
 import Data.Array.Accelerate.LLVM.Metal.Target (Metal(metalContext))
 import Data.Array.Accelerate.Representation.Type (Distribute)
+import Data.Array.Accelerate.AST.Kernel
 
 instance Execute UniformScheduleFun MetalKernel where
   data Linked UniformScheduleFun MetalKernel t =
@@ -91,68 +93,97 @@ executeEffect env = \case
     forM_ signals $ \idx ->
       case prj' idx env of
         ValueSignal signal -> liftIO $ readMVar signal
-        _ -> unsupported "expected signal"
+        _ -> internalError "expected signal"
 
   SignalResolve signals ->
     forM_ signals $ \idx ->
       case prj' idx env of
         ValueSignalResolver signal -> liftIO $ putMVar signal ()
-        _ -> unsupported "expected signal resolver"
+        _ -> internalError "expected signal resolver"
 
   RefWrite (Var _ refIdx) (Var _ valueIdx) ->
     case prj' refIdx env of
       ValueOutputRef write ->
         liftIO $ write (prj' valueIdx env)
-      _ ->
-        unsupported "expected output reference"
+      _ -> internalError "expected output reference"
 
   Exec metadata function arguments -> do
     marshalled <- liftIO $ marshalKernel env function arguments
+
     case marshalled of
       MarshalledKernel kernel kernelEnv -> do
         dims <- mapM (readDimension kernelEnv) (kernelElements kernel)
         let count = product dims
             limit = min (toInteger (maxBound :: Int)) (toInteger (maxBound :: Word32))
 
-        when (count > limit) $ unsupported "Generate element count exceeds launch limits"
+        when (count > limit) $ internalError "Generate element count exceeds launch limits"
 
         when (count > 0) $ liftIO $
-          let context = kernelObjContext (kernelMain kernel) in
+          let mainObject = kernelPhaseLinked (kernelMain kernel)
+              context = kernelObjContext mainObject in
           Buffer.withNewBuffer context (16 * 1024) $ \locks ->
-          Buffer.withBufferContents locks $ \contents ->  do -- TODO: move the locks_array size to some more logical place
-            fillBytes contents 0 (bufferBytes locks) -- initialise all bytes in lock array to 0
-            withKernelArguments
-              context
-              metadata
-              env
-              function
-              arguments
-              (\packed resources -> launch (kernelMain kernel) packed locks resources (fromInteger count))
+            Buffer.withBufferContents locks $ \contents ->
+              -- Only add kernel memory if the size of the memory is > 0
+              withKernelMemory context (kernelMemorySize kernel) $ \memory -> do
+                fillBytes contents 0 (bufferBytes locks) -- initialise all bytes in lock array to 0
+                withKernelArguments context metadata env function arguments $ \packed resources -> do
+                    forM_ (kernelInit kernel) $ \phase ->
+                      launch (kernelPhaseLinked phase) packed locks memory resources 1 1
 
-  _ -> unsupported "assertion/trace execution is not implemented"
+                    launch mainObject packed locks memory resources (fromInteger count) 0
+
+  _ -> internalError "assertion/trace execution is not implemented"
 
 readDimension :: Gamma env -> Idx env Int -> Par Integer
 readDimension env idx =
   let ValueScalar _ n = prj' idx env
   in pure (max 0 (toInteger n))
 
-unsupported :: String -> Par a
-unsupported message =
-  internalError string ("accelerate-llvm-metal: " ++ message)
+withKernelMemory
+  :: Context
+  -> Int
+  -> (Maybe MetalBuffer -> IO a)
+  -> IO a
+withKernelMemory context bytes action
+  | bytes < 0 = internalError "Negative kernel memory size"
+  | bytes == 0 = action Nothing
+  | otherwise = Buffer.withNewBuffer context bytes (action . Just)
 
 -- launches a kernel
-launch :: KernelObject -> MetalBuffer -> MetalBuffer -> [Ptr RawBuffer] -> Int -> IO ()
-launch kernel args locks resrs count
+launch
+  :: KernelObject
+  -> MetalBuffer
+  -> MetalBuffer
+  -> Maybe MetalBuffer
+  -> [Ptr RawBuffer]
+  -> Int
+   -- the size of the threadgroup, for init kernels only one thread needs to run
+   -- 0 means that we let Metal choose a propery threadgroup size for us 
+  -> Word32 
+  -> IO ()
+launch kernel args locks mem resrs count groupSize
   | count < 0 = internalError string "Negative Metal thread count"
   | toInteger count > toInteger (maxBound :: Word32) = internalError string "Metal thread count exceeds Word32"
   | count == 0 = pure ()
   | otherwise = withContext (kernelObjContext kernel) $ \ctx -> withKernelObject kernel $ \pipe ->
       withBuffer args $ \argBfr ->
         withBuffer locks $ \locksBfr ->
-          withArrayLen resrs $ \resrCnt resrArr ->
-            allocaBytes 1024 $ \err -> do
-              status <- FFI.runKernel ctx pipe argBfr locksBfr (fromIntegral count) resrArr (fromIntegral resrCnt) err 1024
-              when (status /= 0) $ peekCString err >>= internalError string
+          withOptionalBuffer mem $ \memBfr ->
+            withArrayLen resrs $ \resrCnt resrArr ->
+              allocaBytes 1024 $ \err -> do
+                status <- FFI.runKernel
+                  ctx
+                  pipe
+                  argBfr
+                  locksBfr
+                  memBfr
+                  (fromIntegral count)
+                  groupSize
+                  resrArr
+                  (fromIntegral resrCnt)
+                  err
+                  1024
+                when (status /= 0) $ peekCString err >>= internalError string
 
 
 executeAwhile

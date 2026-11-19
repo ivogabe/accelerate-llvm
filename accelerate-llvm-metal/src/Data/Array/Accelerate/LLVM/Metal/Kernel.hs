@@ -3,15 +3,17 @@
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE BangPatterns #-}
 
 module Data.Array.Accelerate.LLVM.Metal.Kernel
   ( MetalKernel(..)
   , MetalKernelMetadata(..)
+  , MetalKernelPhase(..)
   , kernelArgLayout
   , alignArgumentOffset
   ) where
 
-import Control.DeepSeq (rnf)
+import Control.DeepSeq
 import System.IO.Unsafe (unsafePerformIO)
 import Data.String (fromString)
 
@@ -24,7 +26,7 @@ import Data.Array.Accelerate.Type
 import Data.Array.Accelerate.LLVM.CodeGen.Environment (sizeOfEnv)
 
 import Data.Array.Accelerate.LLVM.Metal.CodeGen (MetalCode(..), codegen)
-import Data.Array.Accelerate.LLVM.Metal.Compile (compile)
+import Data.Array.Accelerate.LLVM.Metal.Compile (compile, ObjectR)
 import Data.Array.Accelerate.LLVM.Metal.State (evalMetal, defaultTarget)
 import Data.Array.Accelerate.LLVM.Compile.Cache (UID)
 import Data.Array.Accelerate.LLVM.Metal.Operation (MetalOp (..))
@@ -34,18 +36,35 @@ import Data.Array.Accelerate.AST.Schedule (generateKernelNameAndDescription)
 import Data.Array.Accelerate.AST.Exp
 import Data.Array.Accelerate.LLVM.Metal.Link
 import Data.Array.Accelerate.Pretty.Schedule
+import Data.ByteString.Short (ShortByteString)
+import Data.Array.Accelerate.LLVM.Metal.CodeGen.Base
+import Data.Array.Accelerate.LLVM.Metal.Target
+import LLVM.AST.Type.Module
+import Data.Array.Accelerate.LLVM.State
+import Crypto.Hash.XKCP
 
 data MetalKernel env = MetalKernel
-  { kernelUID      :: !UID
-  , kernelMain     :: !KernelObject
-  , kernelElements :: ![Idx env Int]
+  { kernelInit       :: !(Maybe (MetalKernelPhase env))
+  , kernelMain       :: !(MetalKernelPhase env)
+  , kernelUID        :: !UID
+  , kernelElements   :: ![Idx env Int]
+  , kernelMemorySize :: Int
   , kernelDescDetail :: String
   , kernelDescBrief  :: String
   }
 
+data MetalKernelPhase env = MetalKernelPhase
+  { kernelPhaseObject :: ObjectR (KernelType env)
+  , kernelPhaseLinked :: KernelObject
+  , kernelPhaseId     :: {-# UNPACK #-} !ShortByteString
+  }
+
 instance NFData' MetalKernel where
-  rnf' (MetalKernel uid executable elements desc brief) =
-    uid `seq` executable `seq` rnf elements `seq` rnf desc `seq` rnf brief
+  rnf' (MetalKernel ini main uid elements mem desc brief) =
+    maybe () rnf' ini `seq` rnf' main `seq` uid `seq` rnf elements `seq` mem `seq` rnf desc `seq` rnf brief
+
+instance NFData' MetalKernelPhase where
+  rnf' (MetalKernelPhase obj !_ !_) = rnf' obj
 
 data MetalKernelMetadata f = MetalKernelMetadata
   { kernelArgSize       :: !Int
@@ -87,17 +106,19 @@ instance IsKernel MetalKernel where
     , kernelArgsAlignment = kernelArgumentsAlignment func
     }
 
-  compileKernel parameterTypes cluster args =
-    unsafePerformIO $ evalMetal defaultTarget $ do
+  compileKernel parameterTypes cluster args = unsafePerformIO $ evalMetal defaultTarget $ do
 
-      generated <- codegen fullName parameterTypes cluster args
-      obj <- compile uid (fromString fullName) (metalCodeWork generated)
-      exec <- link obj
+      metalCode <- codegen fullName parameterTypes cluster args
+
+      phaseInit <- compilePhase uid 1 `mapM` metalCodeInit metalCode
+      phaseMain <- compilePhase uid 0 $      metalCodeWork metalCode
 
       pure MetalKernel
-        { kernelUID        = uid
-        , kernelMain       = exec
-        , kernelElements   = metalCodeElements generated
+        { kernelInit       = phaseInit
+        , kernelMain       = phaseMain
+        , kernelUID        = uid
+        , kernelElements   = metalCodeElements metalCode
+        , kernelMemorySize = metalCodeKernelMemory metalCode
         , kernelDescDetail = detail
         , kernelDescBrief  = brief
         }
@@ -107,6 +128,15 @@ instance IsKernel MetalKernel where
         (name, detail, brief) = generateKernelNameAndDescription operationName cluster
 
   encodeKernel = Left . kernelUID
+
+compilePhase :: UID -> Int -> Module (KernelType env) -> LLVM Metal (MetalKernelPhase env)
+compilePhase uid variant m = do
+  let uid' = hashIncrement (fromIntegral variant) uid
+  let name = fromString $ moduleName m
+  obj <- compile uid' name m
+  obj `seq` return ()
+  linked <- link obj
+  return $ MetalKernelPhase obj linked name
 
 instance PrettyKernel MetalKernel where
   prettyKernel =

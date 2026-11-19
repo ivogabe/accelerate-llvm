@@ -1,6 +1,7 @@
 module Data.Array.Accelerate.LLVM.Metal.Array.Data
   ( MetalBuffer(..)
   , withBuffer
+  , withOptionalBuffer
   , releaseBuffer
   ) where
 
@@ -27,6 +28,10 @@ withBuffer buffer action =
     case bufferHandle buffer of
       Nothing     -> action nullPtr
       Just handle -> withForeignPtr handle action
+
+withOptionalBuffer :: Maybe MetalBuffer -> (Ptr RawBuffer -> IO a) -> IO a
+withOptionalBuffer Nothing action = action nullPtr
+withOptionalBuffer (Just buffer) action = withBuffer buffer action
 
 releaseBuffer :: MetalBuffer -> IO ()
 releaseBuffer = maybe (pure ()) finalizeForeignPtr . bufferHandle
