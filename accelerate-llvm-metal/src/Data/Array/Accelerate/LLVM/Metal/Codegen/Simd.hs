@@ -4,6 +4,7 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd
   ( simdFirst
@@ -15,9 +16,9 @@ module Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd
   , ShuffleOp(..)
   , simdShuffle
   , simdShuffleIdx
-  , simdShuffleUp   
-  , simdShuffleDown 
-  , simdShuffleXOR  
+  , simdShuffleUp
+  , simdShuffleDown
+  , simdShuffleXOR
   ) where
 
 import Data.Array.Accelerate.LLVM.Metal.Target (Metal)
@@ -36,6 +37,15 @@ import qualified Data.Array.Accelerate.LLVM.CodeGen.Arithmetic as A
 import Data.Array.Accelerate.Error
 import LLVM.AST.Type.Operand
 import Data.Primitive.Vec
+import Data.Bits
+import GHC.TypeLits
+import Data.Proxy
+import qualified Data.Array.Accelerate.LLVM.Internal.LLVMPretty     as LP
+import LLVM.AST.Type.Name
+import LLVM.AST.Type.Downcast
+import Data.Primitive
+import qualified Data.Array.Accelerate.LLVM.CodeGen.Constant as A
+import LLVM.AST.Type.Instruction
 
 -- | Below functions can be found as described in MSL language specs 6.10.2: SIMD-Group Functions
 --
@@ -72,9 +82,140 @@ simdAny (OP_Bool p) = call (Lam BoolPrimType "expr" $ Body (PrimType BoolPrimTyp
 --  (the active thread with the smallest index)
 --  in the SIMD-group to all active threads.
 simdBroadcastFirst :: TypeR a -> Operands a -> CodeGen Metal (Operands a)
-simdBroadcastFirst TupRunit OP_Unit = pure OP_Unit
-simdBroadcastFirst (TupRpair ta tb) (OP_Pair oa ob) = OP_Pair <$> simdBroadcastFirst ta oa <*> simdBroadcastFirst tb ob
-simdBroadcastFirst (TupRsingle t) a
+simdBroadcastFirst = go
+  where
+    go :: TypeR s -> Operands s -> CodeGen Metal (Operands s)
+    go TupRunit         OP_Unit       = return OP_Unit
+    go (TupRpair aR bR) (OP_Pair a b) = OP_Pair <$> go aR a <*> go bR b
+    go (TupRsingle t)   a             = scalar t a
+
+    scalar :: ScalarType s -> Operands s -> CodeGen Metal (Operands s)
+    scalar (SingleScalarType t) = single t
+    scalar (VectorScalarType t) = vector t
+
+    single :: SingleType s -> Operands s -> CodeGen Metal (Operands s)
+    single (NumSingleType t) = num t
+
+    vector :: forall n s. VectorType (Vec n s) -> Operands (Vec n s) -> CodeGen Metal (Operands (Vec n s))
+    vector v@(VectorType w t) a
+      | SingleDict <- singleDict t
+      = let bytes = sizeOf (undefined::s)
+            (m,r) = P.quotRem (w * bytes) 4
+
+            withSomeNat :: Int -> (forall m. KnownNat m => Proxy m -> b) -> b
+            withSomeNat n k =
+              case someNatVal (toInteger n) of
+                Nothing          -> error "Welcome to overthinkers club. The first rule of overthinkers club is: yet to be decided."
+                Just (SomeNat p) -> k p
+         in
+         if r == 0
+            -- bitcast into a <m x i32> vector
+            -- special case for a single element vector
+            then
+              if m == 1
+                 then do
+                   b <- A.bitcast (VectorScalarType v) (scalarType @Int32) a
+                   c <- integral (integralType @Int32) b
+                   A.bitcast scalarType (VectorScalarType v) c
+
+                 else
+                   let vec :: forall m. KnownNat m => Proxy m -> CodeGen Metal (Operands (Vec n s))
+                       vec _ = do
+                         let v' = VectorType m (singleType @Int32)
+
+                         b <- A.bitcast (VectorScalarType v) (VectorScalarType v') a
+
+                         let c = op v' b
+
+                             repack :: Int32 -> CodeGen Metal (Operands (Vec m Int32))
+                             repack 0 = return $ ir v' (A.undef (VectorScalarType v'))
+                             repack i = do
+                               d <- instr $ ExtractElement (i-1) c
+                               e <- integral integralType d
+                               f <- repack (i-1)
+                               instr $ InsertElement (i-1) (op v' f) (op integralType e)
+
+                         h <- repack (P.fromIntegral m)
+                         A.bitcast (VectorScalarType v') (VectorScalarType v) h
+                   in
+                   withSomeNat m vec
+
+            -- Round up to the next multiple of 32:
+            --
+            --   1. bitcast to an integer of the same number of bits: e.g. bitcast <3 x i16> i48
+            --   2. extend that to the next multiple of 32: e.g. zext i48 i64
+            --   3. bitcast to <m+1 x i32>: e.g. bitcast i64 <2 x i32>
+            --
+            else
+              let raw :: LP.Type -> LP.Instr -> CodeGen Metal (LP.Typed LP.Value)
+                  raw ty ins = do
+                    name <- freshLocalName
+                    instr_ (LP.Result (nameToPrettyI name) ins [] [])
+                    return (LP.Typed ty (LP.ValIdent (nameToPrettyI name)))
+
+                  rawUp :: Type u -> LP.Instr -> CodeGen Metal (Operand u)
+                  rawUp ty ins = do
+                    name <- freshLocalName
+                    instr_ (LP.Result (nameToPrettyI name) ins [] [])
+                    return (LocalReference ty name)
+
+                  vec :: forall m. KnownNat m => Proxy m -> CodeGen Metal (Operands (Vec n s))
+                  vec _ = do
+                    let t0Up :: Type (Vec n s)
+                        t0Up = PrimType (ScalarPrimType (VectorScalarType v))
+                        t0 = downcast t0Up
+
+                        t1 = LP.PrimType (LP.Integer (P.fromIntegral ((w*bytes) * 8)))
+                        t2 = LP.PrimType (LP.Integer (P.fromIntegral ((m+1) * 4 * 8)))
+
+                        v' :: VectorType (Vec m Int32)
+                        v' = VectorType (m+1) (singleType @Int32)
+                        t3Up :: Type (Vec m Int32)
+                        t3Up = PrimType (ScalarPrimType (VectorScalarType v'))
+                        t3 = downcast t3Up
+
+                    b <- raw t1 (LP.Conv LP.BitCast (downcast (op v a)) t1)
+                    c <- raw t2 (LP.Conv (LP.ZExt False) b t2)
+                    d <- rawUp t3Up (LP.Conv LP.BitCast c t3)
+                    e <- vector v' (ir v' d)
+                    f <- raw t2 (LP.Conv LP.BitCast (downcast (op v' e)) t2)
+                    g <- raw t1 (LP.Conv (LP.Trunc False False) f t1)
+                    h <- rawUp t0Up (LP.Conv LP.BitCast g t0)
+                    return (ir v h)
+               in withSomeNat (m+1) vec
+
+    num :: NumType s -> Operands s -> CodeGen Metal (Operands s)
+    num (IntegralNumType t) = integral t
+    num (FloatingNumType t) = floating t
+
+    integral :: forall s. IntegralType s -> Operands s -> CodeGen Metal (Operands s)
+    integral TypeInt32 a = simdBroadcastOp (scalarType @Int32) a
+    integral t         a
+      | IntegralDict <- integralDict t
+      = case finiteBitSize (undefined::s) of
+          64 -> do
+            let ta = SingleScalarType (NumSingleType (IntegralNumType t))
+                tb = scalarType @(Vec 2 Int32)
+
+            b <- A.bitcast ta tb a
+            c <- vector (VectorType 2 singleType) b
+            A.bitcast tb ta c
+
+          _  -> do
+            b <- A.fromIntegral t (numType @Int32) a
+            c <- integral integralType b
+            A.fromIntegral integralType (IntegralNumType t) c
+
+    floating :: FloatingType s -> Operands s -> CodeGen Metal (Operands s)
+    floating TypeFloat  a = simdBroadcastOp (scalarType @Float) a
+    floating TypeDouble _ = internalError "How did you get here? Double is not supported in Metal Backend"
+    floating TypeHalf   a = do
+      b <- A.bitcast scalarType (scalarType @Int16) a
+      c <- integral integralType b
+      A.bitcast scalarType (scalarType @Half) c
+
+simdBroadcastOp :: ScalarType a -> Operands a -> CodeGen Metal (Operands a)
+simdBroadcastOp t a 
   | Refl <- scalarTypeIsResult t =
     call (Lam (ScalarPrimType t) "expr" $ Body (PrimType (ScalarPrimType t)) Nothing "air.simd_broadcast_first")
       (ArgumentsCons (op t a) [] ArgumentsNil)
@@ -145,7 +286,92 @@ simdShuffle sop tR val delta = go tR val
     single (NumSingleType t) = num t
 
     vector :: forall n s. VectorType (Vec n s) -> Operands (Vec n s) -> CodeGen Metal (Operands (Vec n s))
-    vector = internalError "vector type for simdShuffle not implemented yet"
+    vector v@(VectorType w t) a
+      | SingleDict <- singleDict t
+      = let bytes = sizeOf (undefined::s)
+            (m,r) = P.quotRem (w * bytes) 4
+
+            withSomeNat :: Int -> (forall m. KnownNat m => Proxy m -> b) -> b
+            withSomeNat n k =
+              case someNatVal (toInteger n) of
+                Nothing          -> error "Welcome to overthinkers club. The first rule of overthinkers club is: yet to be decided."
+                Just (SomeNat p) -> k p
+         in
+         if r == 0
+            -- bitcast into a <m x i32> vector
+            -- special case for a single element vector
+            then
+              if m == 1
+                 then do
+                   b <- A.bitcast (VectorScalarType v) (scalarType @Int32) a
+                   c <- integral (integralType @Int32) b
+                   A.bitcast scalarType (VectorScalarType v) c
+
+                 else
+                   let vec :: forall m. KnownNat m => Proxy m -> CodeGen Metal (Operands (Vec n s))
+                       vec _ = do
+                         let v' = VectorType m (singleType @Int32)
+
+                         b <- A.bitcast (VectorScalarType v) (VectorScalarType v') a
+
+                         let c = op v' b
+
+                             repack :: Int32 -> CodeGen Metal (Operands (Vec m Int32))
+                             repack 0 = return $ ir v' (A.undef (VectorScalarType v'))
+                             repack i = do
+                               d <- instr $ ExtractElement (i-1) c
+                               e <- integral integralType d
+                               f <- repack (i-1)
+                               instr $ InsertElement (i-1) (op v' f) (op integralType e)
+
+                         h <- repack (P.fromIntegral m)
+                         A.bitcast (VectorScalarType v') (VectorScalarType v) h
+                   in
+                   withSomeNat m vec
+
+            -- Round up to the next multiple of 32:
+            --
+            --   1. bitcast to an integer of the same number of bits: e.g. bitcast <3 x i16> i48
+            --   2. extend that to the next multiple of 32: e.g. zext i48 i64
+            --   3. bitcast to <m+1 x i32>: e.g. bitcast i64 <2 x i32>
+            --
+            else
+              let raw :: LP.Type -> LP.Instr -> CodeGen Metal (LP.Typed LP.Value)
+                  raw ty ins = do
+                    name <- freshLocalName
+                    instr_ (LP.Result (nameToPrettyI name) ins [] [])
+                    return (LP.Typed ty (LP.ValIdent (nameToPrettyI name)))
+
+                  rawUp :: Type u -> LP.Instr -> CodeGen Metal (Operand u)
+                  rawUp ty ins = do
+                    name <- freshLocalName
+                    instr_ (LP.Result (nameToPrettyI name) ins [] [])
+                    return (LocalReference ty name)
+
+                  vec :: forall m. KnownNat m => Proxy m -> CodeGen Metal (Operands (Vec n s))
+                  vec _ = do
+                    let t0Up :: Type (Vec n s)
+                        t0Up = PrimType (ScalarPrimType (VectorScalarType v))
+                        t0 = downcast t0Up
+
+                        t1 = LP.PrimType (LP.Integer (P.fromIntegral ((w*bytes) * 8)))
+                        t2 = LP.PrimType (LP.Integer (P.fromIntegral ((m+1) * 4 * 8)))
+
+                        v' :: VectorType (Vec m Int32)
+                        v' = VectorType (m+1) (singleType @Int32)
+                        t3Up :: Type (Vec m Int32)
+                        t3Up = PrimType (ScalarPrimType (VectorScalarType v'))
+                        t3 = downcast t3Up
+
+                    b <- raw t1 (LP.Conv LP.BitCast (downcast (op v a)) t1)
+                    c <- raw t2 (LP.Conv (LP.ZExt False) b t2)
+                    d <- rawUp t3Up (LP.Conv LP.BitCast c t3)
+                    e <- vector v' (ir v' d)
+                    f <- raw t2 (LP.Conv LP.BitCast (downcast (op v' e)) t2)
+                    g <- raw t1 (LP.Conv (LP.Trunc False False) f t1)
+                    h <- rawUp t0Up (LP.Conv LP.BitCast g t0)
+                    return (ir v h)
+               in withSomeNat (m+1) vec
 
     num :: NumType s -> Operands s -> CodeGen Metal (Operands s)
     num (IntegralNumType t) = integral t
@@ -153,28 +379,27 @@ simdShuffle sop tR val delta = go tR val
 
     integral :: forall s. IntegralType s -> Operands s -> CodeGen Metal (Operands s)
     integral TypeInt32 a = do
-      d <- delta' 
+      d <- delta'
       shuffleOp sop ShuffleInt32 d a
-    integral _ _ = internalError "integral types other than int32 for simd shuffle are not implemented yet"
-    -- integral t         a
-    --   | IntegralDict <- integralDict t
-    --   = case finiteBitSize (undefined::s) of
-    --       64 -> do
-    --         let ta = SingleScalarType (NumSingleType (IntegralNumType t))
-    --             tb = scalarType @(Vec 2 Int32)
-    --         --
-    --         b <- A.bitcast ta tb a
-    --         c <- vector (VectorType 2 singleType) b
-    --         A.bitcast tb ta c
-    --
-    --       _  -> do
-    --         b <- A.fromIntegral t (numType @Int32) a
-    --         c <- integral integralType b
-    --         A.fromIntegral integralType (IntegralNumType t) c
+    integral t         a
+      | IntegralDict <- integralDict t
+      = case finiteBitSize (undefined::s) of
+          64 -> do
+            let ta = SingleScalarType (NumSingleType (IntegralNumType t))
+                tb = scalarType @(Vec 2 Int32)
+            --
+            b <- A.bitcast ta tb a
+            c <- vector (VectorType 2 singleType) b
+            A.bitcast tb ta c
+
+          _  -> do
+            b <- A.fromIntegral t (numType @Int32) a
+            c <- integral integralType b
+            A.fromIntegral integralType (IntegralNumType t) c
 
     floating :: FloatingType s -> Operands s -> CodeGen Metal (Operands s)
-    floating TypeFloat  a =  do 
-      d <-  delta' 
+    floating TypeFloat  a =  do
+      d <-  delta'
       shuffleOp sop ShuffleFloat d a
     floating TypeDouble _ = internalError "How did you get here? Double is not supported in Metal Backend"
     floating TypeHalf   a = do

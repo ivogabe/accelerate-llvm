@@ -24,8 +24,8 @@ import Data.Array.Accelerate.LLVM.Metal.Operation (MetalOp(..))
 import Data.Array.Accelerate.Error (internalError)
 
 import qualified Data.ByteString.Short.Char8 as SBS
-import Data.Array.Accelerate.LLVM.CodeGen.Cluster (OpCodeGen, genSequential, opCodeGens, ParLoopCodeGen (..), GPULoopAnalysis (..), parCodeGens, parCodeGenHasMultipleTileLoops, parCodeGenMemory, parCodeGenInitMemory, genParallel, ParTileLoops (..), ParTileLoop (..), parCodeGenFinish)
-import Data.Array.Accelerate.LLVM.CodeGen.Default (defaultCodeGenPermuteUnique, defaultCodeGenFold, defaultCodeGenFold1, defaultCodeGenScan1, defaultCodeGenScan', defaultCodeGenScan, defaultCodeGenBackpermute, defaultCodeGenMap, defaultCodeGenGenerate, defaultCodeGenPermute, FoldScanCodeGen (..), ParCodeGenFoldCommutative, ParCodeGenChainedScan, ScanInclusiveness (..), foldCommKernelMemory, foldCommInit, foldCommFinishThread, defaultParCodeGenFold1, defaultParCodeGenFold, defaultParCodeGenScan, defaultParCodeGenScan', defaultParCodeGenScan1)
+import Data.Array.Accelerate.LLVM.CodeGen.Cluster
+import Data.Array.Accelerate.LLVM.CodeGen.Default
 import Data.Array.Accelerate.LLVM.CodeGen.IR
 
 import qualified LLVM.AST.Type.Function as LLVM
@@ -56,6 +56,8 @@ import Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd (simdgroupBarrier, threadGr
 import LLVM.AST.Type.Instruction.Atomic
 import qualified LLVM.AST.Type.Instruction.RMW as RMW
 import Data.Array.Accelerate.LLVM.Metal.CodeGen.Fold
+import Data.Array.Accelerate.LLVM.Metal.CodeGen.Scan
+import Data.Maybe
 
 data MetalCode env = MetalCode
   { metalCodeElements :: ![Idx env Int]
@@ -759,177 +761,173 @@ parCodeGenFoldCommutative _ tp fun seed identity input output = Exists $ ParLoop
 
 parCodeGenChainedScan
   :: forall env idxEnv sh e. ParCodeGenChainedScan Metal GPULoopAnalysis env idxEnv sh e
-parCodeGenChainedScan = internalError "parCodeGenChainedScan not implemented"
+parCodeGenChainedScan descending foldOrScan inclusiveness tp fun seed identity input codeSeed codeElement codeEnd = Exists $ ParLoopCodeGen
+  analysis
+  -- In kernel memory, store the index of the block we must now handle and the
+  -- reduced value so far. 'Handle' here means that we should now add the value
+  -- of that block.
+  (TupRsingle memoryTp)
+  -- Initialize kernel memory
+  (\ptr envs -> do
+    valuePtrs <- chainedScanInit' descriptorsLength tp ptr
+    case seed of
+      Nothing -> return ()
+      Just s -> do
+        value <- llvmOfExp (compileArrayInstrEnvs envs) s
+        codeSeed envs value
+        tupleStore tp valuePtrs value
+  )
+  -- Initialize a thread(group)
+  (\_ _ -> do
+    -- Store one value per warp in shared memory
+    smemAll <- staticSharedMemTuple tp maxSimdgroups
+    idx <- threadIdxInSimdgroup >>= A.fromIntegral TypeWord32 numType
+    -- The entry in shared memory for this warp
+    smemWarp <- tupleArrayGep tp smemAll idx
+    -- State of look-back
+    lookbackIndex <- staticSharedMemSingle scalarTypeInt
+    lookbackValue <- staticSharedMemTupleSingle tp
+    return (smemAll, smemWarp, lookbackIndex, lookbackValue)
+  )
+  -- Code before the tile loop: initialize value of this warp to identity (zero)
+  (\_ (_, smemWarp, _, _) _ envs -> do
+    case identity of
+      Nothing -> return ()
+      Just identity' -> perThreadBlock $ do
+        value <- llvmOfExp (compileArrayInstrEnvs envs) identity'
+        tupleStore tp smemWarp value
+  )
+  -- Code within the tile loop: perform reduction
+  (\_ (_, smemWarp, _, _) _ envs -> do
+    let fun' = llvmOfFun2 (compileArrayInstrEnvs envs) fun
+    x <- input envs
+    -- TODO: When 'fun' is commutative, we can optimize this by only doing the
+    -- warp-wide reduction once, at the end.
+    activeThreads <- traverse
+      (A.fromIntegral TypeInt32 (IntegralNumType TypeWord32) . OP_Int32)
+      (envsGpuWarpActiveThreads envs)
+    warpValue <- reduceSimdgroup tp fun' activeThreads x
+    perSimdgroup $ do
+      accum <- tupleLoad tp smemWarp
+      new <- combineInDirection envs tp fun identity (envsIsFirst envs) False accum warpValue
+      tupleStore tp smemWarp new
+  )
+  -- Code after the tile loop
+  (\_ (smem, _, lookbackIndex, lookbackValue) kernelMem envs -> simdgroupPerThreadBlock $ do
+    let identity' = fmap (llvmOfExp $ compileArrayInstrEnvs envs) identity
+    let fun' = llvmOfFun2 (compileArrayInstrEnvs envs) fun
+    OP_Word32 activeSimdgroups <- A.fromIntegral TypeInt32 numType (OP_Int32 (envsGpuActiveWarps envs))
 
--- parCodeGenChainedScan
---   :: forall env idxEnv sh e. ParCodeGenChainedScan Metal GPULoopAnalysis env idxEnv sh e
--- parCodeGenChainedScan descending foldOrScan inclusiveness tp fun seed identity input codeSeed codeElement codeEnd = Exists $ ParLoopCodeGen
---   analysis
---   -- In kernel memory, store the index of the block we must now handle and the
---   -- reduced value so far. 'Handle' here means that we should now add the value
---   -- of that block.
---   (TupRsingle memoryTp)
---   -- Initialize kernel memory
---   (\ptr envs -> do
---     valuePtrs <- chainedScanInit descriptorsLength tp ptr
---     case seed of
---       Nothing -> return ()
---       Just s -> do
---         value <- llvmOfExp (compileArrayInstrEnvs envs) s
---         codeSeed envs value
---         tupleStore tp valuePtrs value
---   )
---   -- Initialize a thread(group)
---   (\_ _ -> do
---     -- Store one value per warp in shared memory
---     smemAll <- staticSharedMemTuple tp maxWarps
---     idx <- threadIdxInSimdgroup
---     -- The entry in shared memory for this warp
---     smemWarp <- tupleArrayGep tp smemAll idx
---     -- State of look-back
---     lookbackIndex <- staticSharedMemSingle scalarTypeInt
---     lookbackValue <- staticSharedMemTupleSingle tp
---     return (smemAll, smemWarp, lookbackIndex, lookbackValue)
---   )
---   -- Code before the tile loop: initialize value of this warp to identity (zero)
---   (\_ (_, smemWarp, _, _) _ envs -> do
---     case identity of
---       Nothing -> return ()
---       Just identity' -> perThreadBlock $ do
---         value <- llvmOfExp (compileArrayInstrEnvs envs) identity'
---         tupleStore tp smemWarp value
---   )
---   -- Code within the tile loop: perform reduction
---   (\_ (_, smemWarp, _, _) _ envs -> do
---     dev <- liftCodeGen $ asks ptxDeviceProperties
---     let fun' = llvmOfFun2 (compileArrayInstrEnvs envs) fun
---     x <- input envs
---     -- TODO: When 'fun' is commutative, we can optimize this by only doing the
---     -- warp-wide reduction once, at the end.
---     warpValue <- reduceSimdgroup
---       dev tp fun'
---       (OP_Int32 <$> envsGpuWarpActiveThreads envs)
---       x
---     perSimdgroup $ do
---       accum <- tupleLoad tp smemWarp
---       new <- combineInDirection envs tp fun identity (envsIsFirst envs) False accum warpValue
---       tupleStore tp smemWarp new
---   )
---   -- Code after the tile loop
---   (\_ (smem, _, lookbackIndex, lookbackValue) kernelMem envs -> warpPerThreadBlock $ do
---     let identity' = fmap (llvmOfExp $ compileArrayInstrEnvs envs) identity
---     let fun' = llvmOfFun2 (compileArrayInstrEnvs envs) fun
---     dev <- liftCodeGen $ asks ptxDeviceProperties
---
---     aggregate <-
---       if foldOrScan == IsFold then
---         -- Reduce all per-warp values in smem to a single value.
---         reduceFromSMem dev tp fun' (fromIntegral maxWarps) (envsGpuActiveWarps envs) smem
---       else
---         -- Perform an exclusive over the per-warp values in smem,
---         -- and compute the total aggregate (reduced value).
---         -- This is executed on a single warp.
---         scanFromSMem dir dev tp identity' fun' (fromIntegral maxWarps) (envsGpuActiveWarps envs) smem
---
---     -- Perform look-back to find exclusive prefix for this tile
---     exclusivePrefix <- perWarp' tp $ fst <$> chainedScanLookback envs gridDim' descriptorsLength tp kernelMem lookbackIndex lookbackValue fun seed identity aggregate
---
---     when (foldOrScan == IsScan) $ do
---       -- Add exclusivePrefix to all values in smem
---       lane <- laneId
---
---       let action =
---             A.when (A.lt singleType lane $ OP_Int32 $ envsGpuActiveWarps envs) $ do
---               ptr <- tupleArrayGep tp smem lane
---               value <- tupleLoad tp ptr
---               new <-
---                 -- If there is no identity, do not do anything with the (undefined) value in the first lane
---                 if isNothing identity then do
---                   A.ifThenElse (tp, firstLane dir dev (Just $ OP_Int32 $ envsGpuActiveWarps envs) >>= A.eq singleType lane)
---                     -- First lane directly gets the exclusive prefix
---                     (return exclusivePrefix)
---                     (if envsDescending envs then app2 fun' value exclusivePrefix else app2 fun' exclusivePrefix value)
---                 else do
---                   if envsDescending envs then app2 fun' value exclusivePrefix else app2 fun' exclusivePrefix value
---               tupleStore tp ptr new
---
---       -- If this scan does not have a seed, we need to check if we are in the first tile
---       if isNothing seed then
---         A.when (A.neq singleType (envsTileIndex envs) (A.liftInt 0)) action
---       else
---         action
---   )
---   -- Finialize a thread(group)
---   (\_ _ _ -> return ())
---   -- Finalize the kernel
---   (\ptr envs -> do
---     value <- chainedScanFinish envs descriptorsLength tp ptr
---     codeEnd envs value
---   )
---   -- Code in next tile loop
---   (if foldOrScan == IsFold then Nothing else Just (analysis, \(_, smemWarp, _, _) _ envs -> do
---     dev <- liftCodeGen $ asks ptxDeviceProperties
---     let fun' = llvmOfFun2 (compileArrayInstrEnvs envs) fun
---     x <- input envs
---
---     (scanned, reduced) <- case seed of
---       Just _ -> do
---         -- If there is a seed, then each block and each warp will have a
---         -- prefix.
---         accum <- tupleLoad tp smemWarp
---         scanWarp dir inclusiveness dev tp (Just (False, return accum)) fun'
---           (OP_Int32 <$> envsGpuWarpActiveThreads envs) x
---       Nothing
---         | ScanExclusive <- inclusiveness -> internalError "Exclusive scans (scanl, scanl', scanr') should have a seed"
---         | otherwise -> do
---           -- Not all blocks and warps have a prefix: the first block does not
---           -- have one.
---           --
---           -- Combine the first value of this warp with the prefix of this warp.
---           -- When we then scan over the values in this warp, the prefix is part
---           -- of each value in the warp
---           lane <- laneId
---           -- Combine item in first lane with prefix
---           y <- A.ifThenElse (tp, firstLane dir dev (OP_Int32 <$> envsGpuWarpActiveThreads envs) >>= A.eq singleType lane)
---             ( do
---               -- The first tile does not have a prefix
---               isFirstTile <- A.eq singleType (envsTileIndex envs) (A.liftInt 0)
---               A.ifThenElse (tp, A.land isFirstTile $ envsIsFirst envs)
---                 (return x)
---                 ( do
---                   accum <- tupleLoad tp smemWarp
---                   if envsDescending envs then
---                     app2 fun' x accum
---                   else
---                     app2 fun' accum x
---                 )
---             )
---             (return x)
---
---           scanWarp dir inclusiveness dev tp Nothing fun'
---             (OP_Int32 <$> envsGpuWarpActiveThreads envs) y
---
---     codeElement envs scanned
---
---     perSimdgroup $ do
---       tupleStore tp smemWarp reduced
---   ))
---   where
---     memoryTp = chainedScanKernelMemory descriptorsLength tp
---
---     dir = if descending then RightToLeft else LeftToRight
---     analysis = mempty
---       { gpuLoopScheduleAscending = True
---       , gpuLoopFullWarp = True
---       -- If we know an identity value, we can implement this without loop peeling
---       , gpuLoopPeel = isNothing identity
---       }
---
---     gridDim' :: CodeGen Metal (Operand Word32)
---     gridDim' = do
---       i <- gridDim
---       OP_Word32 w <- A.fromIntegral TypeInt32 numType i
---       return w
+    aggregate <-
+      if foldOrScan == IsFold then do
+        -- Reduce all per-simdgroup values in smem to a single value.
+        reduceFromSMem tp fun' activeSimdgroups smem
+      else
+        -- Perform an exclusive over the per-warp values in smem,
+        -- and compute the total aggregate (reduced value).
+        -- This is executed on a single warp.
+        scanFromSMem dir tp identity' fun' activeSimdgroups smem
+
+    -- Perform look-back to find exclusive prefix for this tile
+    exclusivePrefix <- perSimdgroup' tp $ fst <$> chainedScanLookback' envs gridDim' descriptorsLength tp kernelMem lookbackIndex lookbackValue fun seed identity aggregate
+
+    when (foldOrScan == IsScan) $ do
+      -- Add exclusivePrefix to all values in smem
+      lane <- threadIdxInSimdgroup
+
+      let action =
+            A.when (A.lt singleType lane $ OP_Word32 activeSimdgroups) $ do
+              ptr <- A.fromIntegral TypeWord32 numType lane >>= tupleArrayGep tp smem
+              value <- tupleLoad tp ptr
+              new <-
+                -- If there is no identity, do not do anything with the (undefined) value in the first lane
+                if isNothing identity then do
+                  A.ifThenElse (tp, firstLane dir (Just $ OP_Word32 activeSimdgroups) >>= A.eq singleType lane)
+                    -- First lane directly gets the exclusive prefix
+                    (return exclusivePrefix)
+                    (if envsDescending envs then app2 fun' value exclusivePrefix else app2 fun' exclusivePrefix value)
+                else do
+                  if envsDescending envs then app2 fun' value exclusivePrefix else app2 fun' exclusivePrefix value
+              tupleStore tp ptr new
+
+      -- If this scan does not have a seed, we need to check if we are in the first tile
+      if isNothing seed then
+        A.when (A.neq singleType (envsTileIndex envs) (A.liftInt 0)) action
+      else
+        action
+  )
+  -- Finialize a thread(group)
+  (\_ _ _ -> return ())
+  -- Finalize the kernel
+  (\ptr envs -> do
+    value <- chainedScanFinish' envs descriptorsLength tp ptr
+    codeEnd envs value
+  )
+  -- Code in next tile loop
+  (if foldOrScan == IsFold then Nothing else Just (analysis, \(_, smemWarp, _, _) _ envs -> do
+    let fun' = llvmOfFun2 (compileArrayInstrEnvs envs) fun
+    x <- input envs
+
+    activeThreads <- traverse
+      (A.fromIntegral TypeInt32 (IntegralNumType TypeWord32) . OP_Int32)
+      (envsGpuWarpActiveThreads envs)
+
+    (scanned, reduced) <- case seed of
+      Just _ -> do
+        -- If there is a seed, then each block and each warp will have a
+        -- prefix.
+        accum <- tupleLoad tp smemWarp
+        scanSimdgroup dir inclusiveness tp (Just (False, return accum)) fun' activeThreads x
+      Nothing
+        | ScanExclusive <- inclusiveness -> internalError "Exclusive scans (scanl, scanl', scanr') should have a seed"
+        | otherwise -> do
+          -- Not all blocks and warps have a prefix: the first block does not
+          -- have one.
+          --
+          -- Combine the first value of this warp with the prefix of this warp.
+          -- When we then scan over the values in this warp, the prefix is part
+          -- of each value in the warp
+          lane <- threadIdxInSimdgroup >>= A.fromIntegral TypeWord32 numType
+          -- Combine item in first lane with prefix
+          y <- A.ifThenElse (tp, firstLane dir activeThreads >>= A.eq singleType lane)
+            ( do
+              -- The first tile does not have a prefix
+              isFirstTile <- A.eq singleType (envsTileIndex envs) (A.liftInt 0)
+              A.ifThenElse (tp, A.land isFirstTile $ envsIsFirst envs)
+                (return x)
+                ( do
+                  accum <- tupleLoad tp smemWarp
+                  if envsDescending envs then
+                    app2 fun' x accum
+                  else
+                    app2 fun' accum x
+                )
+            )
+            (return x)
+
+          scanSimdgroup dir inclusiveness tp Nothing fun' activeThreads y
+
+    codeElement envs scanned
+
+    perSimdgroup $ do
+      tupleStore tp smemWarp reduced
+  ))
+  where
+    memoryTp = chainedScanKernelMemory' descriptorsLength tp
+
+    dir = if descending then RightToLeft else LeftToRight
+    analysis = mempty
+      { gpuLoopScheduleAscending = True
+      , gpuLoopFullWarp = True
+      -- If we know an identity value, we can implement this without loop peeling
+      , gpuLoopPeel = isNothing identity
+      }
+
+    gridDim' :: CodeGen Metal (Operand Word32)
+    gridDim' = do
+      i <- threadsPerGrid >>= A.fromIntegral TypeWord32 numType
+      OP_Word32 w <- A.fromIntegral TypeInt32 numType i
+      return w
 
 -- Maximum number of simdgroups per threadgroup
 maxSimdgroups :: Word64

@@ -30,7 +30,7 @@ import Data.Array.Accelerate.LLVM.CodeGen.Environment
 import Data.Array.Accelerate.LLVM.CodeGen.IR (Operands (..))
 import Data.Array.Accelerate.LLVM.CodeGen.Base
 import LLVM.AST.Type.Operand
-import Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd (simdFirst)
+import Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd (simdFirst, simdBroadcastFirst)
 import LLVM.AST.Type.Instruction.Volatile
 import Data.Array.Accelerate.LLVM.CodeGen.Sugar
 import Data.Array.Accelerate.Representation.Type
@@ -40,6 +40,7 @@ import LLVM.AST.Type.GetElementPtr
 import Data.Array.Accelerate.Representation.Elt
 import qualified Data.Array.Accelerate.LLVM.CodeGen.Constant as A
 import Data.Bits
+import Data.Array.Accelerate.Error (internalError)
 
 -- -- The struct passed as argument to a call contains:
 -- --  * work_function: ptr
@@ -178,14 +179,13 @@ threadsPerGrid            = lr "tpg"
 simdgroupsPerThreadgroup  = lr "smdgptg"
 threadgroupsPerGrid       = lr "threadgroups_per_grid"
 
--- perWarp' :: TypeR e -> CodeGen Metal (Operands e) -> CodeGen Metal (Operands e)
--- perWarp' tp action = do
---   lane <- threadIdxInSimdgroup
---   value <- A.ifThenElse
---     (tp, A.eq singleType lane (liftInt32 0))
---     action
---     (return $ A.undefs tp)
---   __broadcast tp Nothing value
+perSimdgroup' :: TypeR e -> CodeGen Metal (Operands e) -> CodeGen Metal (Operands e)
+perSimdgroup' tp action = do
+  value <- A.ifThenElse
+    (tp, simdFirst)
+    action
+    (return $ A.undefs tp)
+  simdBroadcastFirst tp value
 
 -- Executes code in only one simd group per threadblock
 simdgroupPerThreadBlock :: CodeGen Metal () -> CodeGen Metal ()

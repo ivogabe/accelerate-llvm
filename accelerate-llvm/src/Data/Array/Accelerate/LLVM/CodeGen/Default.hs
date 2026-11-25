@@ -38,7 +38,13 @@ module Data.Array.Accelerate.LLVM.CodeGen.Default (
   chainedScanKernelMemory, chainedScanKernelMemorySlot,
   chainedScanInit, chainedScanLookback, chainedScanFinish,
   chainedScanDescriptorIdxTag, chainedScanGetDescriptorSlot,
-  combineInDirection, flagAggregate, flagPrefix
+  combineInDirection, flagAggregate, flagPrefix,
+
+  ChainedScanKernelMemory', ChainedScanKernelMemorySlot',
+  chainedScanKernelMemory', chainedScanKernelMemorySlot',
+  chainedScanInit', chainedScanLookback', chainedScanFinish',
+  chainedScanDescriptorIdxTag', chainedScanGetDescriptorSlot',
+  flagAggregate', flagPrefix'
 ) where
 
 import Data.Array.Accelerate.Representation.Array
@@ -963,3 +969,298 @@ combineInDirection envs tp fun initial isFirst reversed a b
 flagAggregate, flagPrefix :: Operand Word8
 flagAggregate = A.scalar scalarTypeWord8 0
 flagPrefix = A.scalar scalarTypeWord8 1
+
+type ChainedScanKernelMemory' e = SizedArray (Struct (BufferEltR (ChainedScanKernelMemorySlot' e)))
+type ChainedScanKernelMemorySlot' e = ((Word32, e), e)
+
+chainedScanKernelMemory' :: Int -> TypeR e -> PrimType (ChainedScanKernelMemory' e)
+chainedScanKernelMemory' descriptorsLength tp =
+  ArrayPrimType (fromIntegral descriptorsLength) $
+    StructPrimType False $ bufferEltsR $ chainedScanKernelMemorySlot' tp
+
+chainedScanKernelMemorySlot' :: TypeR e -> TypeR (ChainedScanKernelMemorySlot' e)
+chainedScanKernelMemorySlot' tp = TupRsingle scalarTypeWord32 `TupRpair` tp `TupRpair` tp
+
+-- | Initialize kernel memory for a chained scan.
+-- Note that this function is sequential, and GPU backends should use a
+-- parallel variant of this function (ideally).
+-- Caller of this function should still write the seed to memory manually.
+-- This function returns a pointer to that location
+chainedScanInit'
+  :: Int
+  -> TypeR e
+  -> Operand (Ptr (Struct (ChainedScanKernelMemory' e)))
+  -> CodeGen target (TupR Operand (Distribute Ptr (BufferEltR e)))
+chainedScanInit' descriptorsLength tp ptr = do
+  -- Initialize all flags (but the first) to flagInit
+  Loop.imapFromStepTo [] (A.liftInt 1) (A.liftInt 1) (A.liftInt descriptorsLength) $ \i -> do
+    (flagPtr, _, _) <- chainedScanGetDescriptorSlot' descriptorsLength tp ptr i
+    -- Initialize with 0xFF:
+    -- Tag is stored in 7 most significant bits, and 0xFE is the tag
+    -- before 0 (with wrap around).
+    -- The state is stored in the least significant bit, and 1 denotes
+    -- that that tile is finished (flagPrefix).
+    _ <- instrMD' (Store NonVolatile flagPtr (A.integral TypeWord32 0xFFFFFFFF) Nothing) (bufferMetadata' Nothing)
+    return ()
+
+  -- Tile i starts look-back at index i, and writes result to index i+1.
+  -- When available, the seed is thus written to index 0 here.
+  -- Always set first flag to 'prefix available', to let look-back of first
+  -- tile succeed (with garbage value; that value is not used since
+  -- combineInDirection checks whether a seed is given.)
+  (flagPtr, _, valuePtrs) <- chainedScanGetDescriptorSlot' descriptorsLength tp ptr $ A.liftInt 0
+  -- tag = 0, tag | flagPrefix = flagPrefix, so
+  -- we can write flagPrefix directly.
+  _ <- instrMD' (Store NonVolatile flagPtr flagPrefix' Nothing) (bufferMetadata' Nothing)
+  return valuePtrs
+
+-- | Concludes a chained scan by returning the total reduced value
+chainedScanFinish'
+  :: Envs env idxEnv
+  -> Int
+  -> TypeR e
+  -> Operand (Ptr (Struct (ChainedScanKernelMemory' e)))
+  -> CodeGen target (Operands e)
+chainedScanFinish' envs descriptorsLength tp ptr = do
+  let tileCount
+        | envsLoopDepth envs /= 0 = internalError "Parallel scan should be 1-dimensional here"
+        | (_, tc) : _ <- envsTileSizeCount envs = tc
+        | otherwise = internalError "envsTileSizeCount should not be empty during codegen of parallel scan"
+
+  (descIdx, _) <- chainedScanDescriptorIdxTag' descriptorsLength tileCount
+  (_, _, valuePtrs) <- chainedScanGetDescriptorSlot' descriptorsLength tp ptr descIdx
+  tupleLoad tp valuePtrs
+
+chainedScanLookback'
+  :: (CompileForeignExp target, Intrinsic target)
+  => Envs env idxEnv
+  -> CodeGen target (Operand Word32) -- Acquire number of threads (or thread groups in case of GPUs)
+  -> Int
+  -> TypeR e
+  -> Operand (Ptr (Struct (ChainedScanKernelMemory' e)))
+  -> Operand (Ptr Int)
+  -> TupR Operand (Distribute Ptr (BufferEltR e))
+  -> Fun env (e -> e -> e)
+  -> Maybe (Exp env e) -- Seed
+  -> Maybe (Exp env e) -- Identity
+  -> Operands e -- Reduced value of current tile
+  -> CodeGen target (Operands e, Operands e) -- Exclusive, inclusive prefix of this tile
+chainedScanLookback' envs getThreadCount descriptorsLength tp ptr lookbackIndex lookbackValue fun seed identity aggregate = do
+  -- Before sharing our aggregate, check if we can already write to this
+  -- slot in the cyclic buffer in 'ptr'.
+  --
+  -- To ensure overwrites of values that are still needed, we let tile i
+  -- synchronize with tile i - S, where
+  -- S = max(buffer_length - 2*max_threads + 1, 1)
+  -- (assuming buffer_length >= 2)
+  -- Tile i must wait with sharing its aggregate until tile i - S has
+  -- flag 'prefix available'.
+  -- Note that this description was written for CPUs, but it extends to GPUs
+  -- by replacing 'thread' with 'threadgroup' (since a threadgroup is the unit
+  -- that handles one tile at a time).
+  --
+  -- For the correctness of this protocol, we need the following lemma:
+  -- The look-back of tile k goes no further than tile k - max_threads.
+  -- Sketch of proof: each time the thread of tile k finds flag
+  -- 'aggregate available', it goes to the previous tile. Since the look-
+  -- back and the threads producing the aggregates go in different
+  -- directions, the thread of tile k sees at most one 'aggregate
+  -- available' per other thread, thus at most max_threads-1 in total.
+  -- The look-back will thus not go further back than tile
+  -- k - max_threads.
+  --
+  -- We demonstrate the correctness of this protocol separately for S>1
+  -- and S=1. First, assume S > 1.
+  -- By the definition of S, S = buffer_length - 2 * max_threads + 1
+  -- Assume tile k is not ready yet. Tiles k - max_threads to k must not
+  -- be overwritten yet in the cyclic buffer, i.e. tile indices
+  -- k - max_threads + buffer_length and larger may not write yet.
+  -- This protocol blocks tile k + S from writing at this point,
+  -- but later tiles (eg k + S + 1) can already share their aggregate.
+  -- Since two threads are blocked at this point (the thread handling
+  -- tile k and the thread for tile k + S), at most max_threads-2 threads
+  -- may write an aggregate to tiles k+S+1 to k+S+max_threads-2
+  -- (inclusive). Tiles whose index is at least k+S+max_threads-1 will
+  -- not start yet, when tile k is not ready.
+  -- We thus have to ensure that:
+  -- k + S + max_threads - 1 <= k - max_threads + buffer_length
+  -- We know S = buffer_length - 2 * max_threads + 1,
+  -- and by adding 'k + max_threads - 1' to both sides and rearranging,
+  -- we get:
+  -- k + S + max_threads - 1 <= k - max_threads + buffer_length
+  --
+  -- Now assume S = 1.
+  -- The scan now essentially behaves like a regular chained scan,
+  -- without decoupled look-back: the "look-back" of tile i only starts
+  -- when tile i-1 is completed, and the look-back will thus directly
+  -- succeed.
+  --
+  -- Note that we get no benefits of the decoupled look-back when S=1,
+  -- but we can this way still have a correct scan when the program runs
+  -- on more threads than anticipated. The buffer_length should be chosen
+  -- to be at least 3 times the expected maximum number of threads.
+  -- However, since this is set at compile-time and the number of threads
+  -- follows at run-time, we have to make an estimation here. By the
+  -- design of this protocol, the estimation will not influence
+  -- correctness, but will only influence the performance.
+
+  -- Compute the 'S' from above
+  syncDistance <- do
+    threads <- getThreadCount
+    threads' <- A.fromIntegral TypeWord32 numType $ OP_Word32 threads
+    threads2 <- A.mul numType threads' $ A.liftInt 2
+    sub <- A.sub numType (A.liftInt descriptorsLength) threads2
+    plusOne <- A.add numType sub $ A.liftInt 1
+    A.max singleType plusOne $ A.liftInt 1
+
+  -- Synchronize with previous tile by waiting on its prefix
+  syncIndex <-
+    A.sub numType (envsTileIndex envs) syncDistance
+      >>= A.add numType (A.liftInt 1)
+  -- Note: we check for 'greater than zero' instead of 'greater than or
+  -- equal to zero'.
+  -- Index zero is initialized with the seed (if a seed is available),
+  -- and ignored otherwise. The first tile writes to index 1, since tile
+  -- i writes to descriptor i+1 (and starts look-back at index i).
+  A.when (A.gt singleType syncIndex $ A.liftInt 0) $ do
+    _ <- Loop.while [] TupRunit
+      (\_ -> do
+        (prevDescIdx, prevTag) <- chainedScanDescriptorIdxTag' descriptorsLength syncIndex
+        (prevFlagPtr, _, _) <- chainedScanGetDescriptorSlot' descriptorsLength tp ptr prevDescIdx
+
+        flag <- instrMD (AtomicLoad scalarType prevFlagPtr Acquire) (bufferMetadata' Nothing)
+        flagPrefix'' <- A.bor TypeWord32 prevTag $ OP_Word32 flagPrefix'
+        -- Block while this tile has no prefix
+        A.neq singleType flag flagPrefix''
+      )
+      (\_ -> return OP_Unit)
+      OP_Unit
+    return ()
+
+  -- Perform regular work for look-back
+
+  -- Share our aggregate (except for the first tile)
+  nextTileIdx <- A.add numType (envsTileIndex envs) (A.liftInt 1)
+  (thisDescIdx, thisTag) <- chainedScanDescriptorIdxTag' descriptorsLength nextTileIdx
+  (thisFlagPtr, thisAggregatePtrs, thisPrefixPtrs) <- chainedScanGetDescriptorSlot' descriptorsLength tp ptr thisDescIdx
+  A.when (A.neq singleType (envsTileIndex envs) (A.liftInt 0)) $ do
+    tupleStore tp thisAggregatePtrs aggregate
+    OP_Word32 newFlag <- A.bor TypeWord32 thisTag $ OP_Word32 flagAggregate'
+    _ <- instrMD' (AtomicStore scalarType thisFlagPtr newFlag Release) (bufferMetadata' Nothing)
+    return ()
+
+  -- Initialize look-back
+  _ <- instr' $ Store NonVolatile lookbackIndex (op scalarTypeInt $ envsTileIndex envs) Nothing
+  case identity of
+    Nothing -> return ()
+    Just identity' -> do
+      value <- llvmOfExp (compileArrayInstrEnvs envs) identity'
+      tupleStore tp lookbackValue value
+
+  -- Decoupled look-back
+  _ <- Loop.while [] TupRunit
+    (\_ -> do
+      idx <- instr $ Load NonVolatile lookbackIndex Nothing
+      (prevDescIdx, prevTag) <- chainedScanDescriptorIdxTag' descriptorsLength idx
+      (prevFlagPtr, prevAggregatePtrs, prevPrefixPtrs) <- chainedScanGetDescriptorSlot' descriptorsLength tp ptr prevDescIdx
+
+      flag <- instrMD (AtomicLoad scalarType prevFlagPtr Acquire) (bufferMetadata' Nothing)
+
+      flagAggregate'' <- A.bor TypeWord32 prevTag $ OP_Word32 flagAggregate'
+      flagPrefix'' <- A.bor TypeWord32 prevTag $ OP_Word32 flagPrefix'
+
+      hasAggregate <- A.eq singleType flag flagAggregate''
+      hasPrefix <- A.eq singleType flag flagPrefix''
+
+      _ <- A.ifThenElse (TupRunit, A.lor hasAggregate hasPrefix)
+        (do
+          value <- A.ifThenElse (tp, return hasPrefix)
+            (tupleLoad tp prevPrefixPtrs) (tupleLoad tp prevAggregatePtrs)
+          current <- tupleLoad tp lookbackValue
+
+          isFirst <- A.eq singleType idx $ envsTileIndex envs
+
+          new <- combineInDirection envs tp fun identity isFirst True current value
+          tupleStore tp lookbackValue new
+
+          -- Increment lookbackIndex
+          -- Note that this will only be used when hasAggregate = true;
+          -- when hasPrefix = true the loop will exit and this value will
+          -- not be used.
+          OP_Int idx' <- A.sub numType idx $ A.liftInt 1
+          _ <- instr $ Store NonVolatile lookbackIndex idx' Nothing
+
+          return OP_Unit
+        )
+        ( return OP_Unit ) -- TODO: sleep?
+
+      A.lnot hasPrefix
+    )
+    (\_ -> return OP_Unit)
+    OP_Unit
+  exclusivePrefix <- tupleLoad tp lookbackValue
+
+  isFirstTile <- A.eq singleType (envsTileIndex envs) (A.liftInt 0)
+  -- Add local value to exclusive prefix to compute inclusive prefix
+  inclusivePrefix <- combineInDirection envs tp fun seed isFirstTile False exclusivePrefix aggregate
+
+  tupleStore tp thisPrefixPtrs inclusivePrefix
+  OP_Word32 newFlag <- A.bor TypeWord32 thisTag $ OP_Word32 flagPrefix'
+  _ <- instrMD' (AtomicStore scalarType thisFlagPtr newFlag Release) (bufferMetadata' Nothing)
+  return (exclusivePrefix, inclusivePrefix)
+
+
+chainedScanDescriptorIdxTag' :: Int -> Operands Int -> CodeGen target (Operands Int, Operands Word32)
+chainedScanDescriptorIdxTag' descriptorsLength tileIdx = do
+  descIdx <- A.rem TypeInt tileIdx (A.liftInt descriptorsLength)
+  tag <- A.quot TypeInt tileIdx (A.liftInt descriptorsLength) >>= A.mul numType (A.liftInt 2)
+  tag8 <- A.fromIntegral TypeInt (numType @Word32) tag
+  return (descIdx, tag8)
+
+chainedScanGetDescriptorSlot'
+  :: Int
+  -> TypeR e
+  -> Operand (Ptr (Struct (ChainedScanKernelMemory' e)))
+  -> Operands Int
+  -> CodeGen target
+      ( Operand (Ptr Word32)
+      , TupR Operand (Distribute Ptr (BufferEltR e))
+      , TupR Operand (Distribute Ptr (BufferEltR e)))
+chainedScanGetDescriptorSlot' descriptorsLength tp ptr (OP_Int i) = do
+  slot <- instr' $ GetElementPtr $
+    GEP ptr (A.num numType 0 :: Operand Int32) $
+    GEPStruct (chainedScanKernelMemory' descriptorsLength tp) TupleIdxSelf $
+    GEPArray i GEPEmpty
+  ptrs <- tuplePtrs (chainedScanKernelMemorySlot' tp) slot
+  case ptrs of
+    TupRsingle flag `TupRpair` valueAggregate `TupRpair` valuePrefix -> return (flag, valueAggregate, valuePrefix)
+    _ -> internalError "Pair impossible"
+
+-- -- initial: the initial value of the accumulator ('a'). This function
+-- --   checks whether this is Just or Nothing to know whether the variable
+-- --   was initialized or not.
+-- -- isFirst: whether this is the first iteration. When isFirst is true and
+-- --   initial Nothing, this function will not use the value in 'a' and
+-- --   directly return 'b'. Otherwise it will combine 'a' and 'b'.
+-- -- reversed: whether the direction should be reversed (ie fun should be flipped)
+-- combineInDirection :: (CompileForeignExp target, Intrinsic target) => Envs env idxEnv -> TypeR e -> Fun env (e -> e -> e) -> Maybe a -> Operands Bool -> Bool -> Operands e -> Operands e -> CodeGen target (Operands e)
+-- combineInDirection envs tp fun initial isFirst reversed a b
+--   | isJust initial = do
+--     if envsDescending envs /= reversed then
+--       app2 (llvmOfFun2 (compileArrayInstrEnvs envs) fun) b a
+--     else
+--       app2 (llvmOfFun2 (compileArrayInstrEnvs envs) fun) a b
+--   | otherwise =
+--     A.ifThenElse' (tp, isFirst)
+--       ( return b )
+--       ( do
+--         if envsDescending envs /= reversed then
+--           app2 (llvmOfFun2 (compileArrayInstrEnvs envs) fun) b a
+--         else
+--           app2 (llvmOfFun2 (compileArrayInstrEnvs envs) fun) a b
+--       )
+
+flagAggregate', flagPrefix' :: Operand Word32
+flagAggregate' = A.scalar scalarTypeWord32 0
+flagPrefix' = A.scalar scalarTypeWord32 1
+
