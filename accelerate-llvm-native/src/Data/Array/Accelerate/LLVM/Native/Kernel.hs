@@ -43,10 +43,12 @@ import Control.DeepSeq
 import Foreign.Ptr
 import Prettyprinter
 import Data.String
+import Language.Haskell.TH (CodeQ)
 
 data NativeKernel env where
   NativeKernel
     :: { kernelFunction   :: !(Lifetime (FunPtr (KernelType env)))
+       , kernelObject     :: !(Either (CodeQ (FunPtr (KernelType env))) (ObjectR (KernelType env))) -- either a code of fun pointer (native foreign) or object file contents
        , kernelId         :: {-# UNPACK #-} !ShortByteString
        , kernelUID        :: {-# UNPACK #-} !UID
        -- Note: [Kernel Memory]
@@ -63,7 +65,8 @@ data NativeKernel env where
     -> NativeKernel env
 
 instance NFData' NativeKernel where
-  rnf' (NativeKernel fn !_ !_ !_ s l) = unsafeGetValue fn `seq` rnf s `seq` rnf l
+  -- TODO: rnf kernelObject, alternative we could ensure that the value doesn't have thunks in the first place.
+  rnf' (NativeKernel fn !_ !_ !_ !_ s l) = unsafeGetValue fn `seq` rnf s `seq` rnf l
 
 newtype NativeKernelMetadata f =
   NativeKernelMetadata { kernelArgsSize :: Int }
@@ -84,11 +87,12 @@ instance IsKernel NativeKernel where
     in
       unsafePerformIO $ evalLLVM defaultTarget $ do
         (sz, module') <- codegen fullName env cluster args
-        obj <- compile uid (fromString $ fullName) module'
+        !obj <- compile uid (fromString $ fullName) module'
         funPtr <- link obj
-        return $ NativeKernel funPtr (fromString $ fullName) uid sz detail brief
-  compileKernel (ExecSingle op@(NForeign name _ kernelMem funPtr)) = FirstOrderKernel $ NativeKernel
+        return $ NativeKernel funPtr (Right obj) (fromString $ fullName) uid sz detail brief
+  compileKernel (ExecSingle op@(NForeign name _ kernelMem !funPtr !codeFunPtr)) = FirstOrderKernel $ NativeKernel
       (unsafePerformIO $ newLifetime funPtr)
+      (Left codeFunPtr)
       (fromString $ fullName)
       uid
       kernelMem
@@ -106,9 +110,9 @@ instance PrettyKernel NativeKernel where
     where
       go :: OpenKernelFun NativeKernel env t -> Adoc
       go (KernelFunLam _ f) = go f
-      go (KernelFunBody (NativeKernel _ name _ _ "" _))
+      go (KernelFunBody (NativeKernel _ _ name _ _ "" _))
         = fromString $ take 32 $ toString name
-      go (KernelFunBody (NativeKernel _ name _ _ detail brief))
+      go (KernelFunBody (NativeKernel _ _ name _ _ detail brief))
         = fromString (take 32 $ toString name)
         <+> flatAlt (group $ line' <> "-- " <> desc)
           ("{- " <> desc <> " -}")

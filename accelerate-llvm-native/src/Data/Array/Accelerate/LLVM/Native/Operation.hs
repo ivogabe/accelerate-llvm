@@ -48,6 +48,7 @@ import Control.Monad.State.Strict
 import Data.Typeable
 import Data.ByteString.Builder
 import Data.String
+import Language.Haskell.TH (CodeQ)
 
 data NativeOp (fusible :: IsFusible) t where
   NMap         :: NativeOp Fusible (Fun' (s -> t)    -> In sh s -> Out sh  t -> ())
@@ -93,6 +94,7 @@ data NativeOp (fusible :: IsFusible) t where
                -> !Bool -- whether this operation allows in-place updates
                -> !Int -- size of (word-aligned) kernel memory in bytes
                -> !(ForeignAfun f)
+               -> !(CodeQ (ForeignAfun f))
                -> NativeOp NonFusible f
 
 type ForeignAfun f = FunPtr (CodeGen.KernelType (SFunToEnv (FirstOrderSArgs f)))
@@ -114,7 +116,7 @@ instance PrettyOperation NativeOp where
     RightToLeft -> "scanr'"
   prettyOperation NFold        = "fold"
   prettyOperation NFold1       = "fold1"
-  prettyOperation (NForeign name _ _ _) = fromString $ "foreign." ++ name
+  prettyOperation (NForeign name _ _ _ _) = fromString $ "foreign." ++ name
 
 instance NFDataOp NativeOp where
   rnfOp !_ = ()
@@ -176,7 +178,7 @@ instance EncodeOperation NativeOp where
   encodeOperation (NScan' RightToLeft) = intHost $(hashQ ("Scanr'" :: String))
   encodeOperation NFold        = intHost $(hashQ ("Fold" :: String))
   encodeOperation NFold1       = intHost $(hashQ ("Fold1" :: String))
-  encodeOperation (NForeign name inplace' kernelMem _ptr) =
+  encodeOperation (NForeign name inplace' kernelMem _ptr _code) =
     intHost $(hashQ ("Foreign" :: String))
       <> (int8 $ if inplace' then 1 else 0)
       <> intHost kernelMem
@@ -396,7 +398,7 @@ instance MakesILP NativeOp where
     fusionILP.bounds %= (<> defaultBounds bsIn c bsOut)
     -- Not the same shape, so no in-place paths.
 
-  opInplace (NForeign _ inplace' _ _) = inplace'
+  opInplace (NForeign _ inplace' _ _ _) = inplace'
 
   labelLabelledArg :: Solution -> Node Comp -> LabelledArg env a -> LabelledArgOp NativeOp env a
   labelLabelledArg vars c (L x@(ArgArray In  _ _ _) y) = LOp x y (vars M.! ReadDir  (getLabelArrDep y) c)
