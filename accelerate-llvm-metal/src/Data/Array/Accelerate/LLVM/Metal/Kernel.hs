@@ -51,6 +51,7 @@ data MetalKernel env = MetalKernel
   , kernelMemorySize :: Int
   , kernelDescDetail :: String
   , kernelDescBrief  :: String
+  , kernelSkipEmpty  :: Bool -- ^ Whether the kernel may be skipped if the input is empty
   }
 
 data MetalKernelPhase env = MetalKernelPhase
@@ -60,7 +61,7 @@ data MetalKernelPhase env = MetalKernelPhase
   }
 
 instance NFData' MetalKernel where
-  rnf' (MetalKernel ini main uid elements mem desc brief) =
+  rnf' (MetalKernel ini main uid elements mem desc brief _) =
     maybe () rnf' ini `seq` rnf' main `seq` uid `seq` rnf elements `seq` mem `seq` rnf desc `seq` rnf brief
 
 instance NFData' MetalKernelPhase where
@@ -121,6 +122,7 @@ instance IsKernel MetalKernel where
         , kernelMemorySize = metalCodeKernelMemory metalCode
         , kernelDescDetail = detail
         , kernelDescBrief  = brief
+        , kernelSkipEmpty  = metalCodeSkipEmpty metalCode
         }
       where
         fullName = name ++ "-" ++ show uid

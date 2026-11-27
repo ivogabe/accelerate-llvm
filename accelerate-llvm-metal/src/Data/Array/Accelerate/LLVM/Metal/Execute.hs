@@ -22,7 +22,7 @@ import Foreign.Ptr (Ptr)
 import Data.Array.Accelerate.AST.Idx (Idx)
 import Data.Array.Accelerate.AST.Execute (Execute(..))
 import Data.Array.Accelerate.AST.LeftHandSide
-  ( LeftHandSide(..), lhsToTupR, Exists (..) )
+  ( LeftHandSide(..), lhsToTupR )
 import Data.Array.Accelerate.AST.Schedule (IOFun)
 import Data.Array.Accelerate.AST.Schedule.Uniform
   ( UniformScheduleFun(..), UniformSchedule, Effect(..), UniformSchedule' (..), InputOutputR (..), Output, PrimBool, OutputRef )
@@ -46,7 +46,6 @@ import Foreign.Marshal.Utils (fillBytes)
 import Control.Monad.Reader (asks)
 import Data.Array.Accelerate.LLVM.Metal.Target (Metal(metalContext))
 import Data.Array.Accelerate.Representation.Type (Distribute)
-import Data.Array.Accelerate.AST.Kernel
 
 instance Execute UniformScheduleFun MetalKernel where
   data Linked UniformScheduleFun MetalKernel t =
@@ -118,7 +117,7 @@ executeEffect env = \case
 
         when (count > limit) $ internalError "Generate element count exceeds launch limits"
 
-        when (count > 0) $ liftIO $
+        when (count > 0 || not (kernelSkipEmpty kernel)) $ liftIO $
           let mainObject = kernelPhaseLinked (kernelMain kernel)
               context = kernelObjContext mainObject in
           Buffer.withNewBuffer context (16 * 1024) $ \locks ->
@@ -130,7 +129,7 @@ executeEffect env = \case
                     forM_ (kernelInit kernel) $ \phase ->
                       launch (kernelPhaseLinked phase) packed locks memory resources 1 1
 
-                    launch mainObject packed locks memory resources (fromInteger count) 0
+                    launch mainObject packed locks memory resources (fromInteger (max 1 count)) 0
 
   _ -> internalError "assertion/trace execution is not implemented"
 
