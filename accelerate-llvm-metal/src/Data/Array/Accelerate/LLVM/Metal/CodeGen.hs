@@ -690,9 +690,9 @@ scanCode = FoldScanCodeGen (Just parCodeGenFoldCommutative) parCodeGenChainedSca
 parCodeGenFoldCommutative :: ParCodeGenFoldCommutative Metal GPULoopAnalysis env idxEnv sh e
 parCodeGenFoldCommutative _ tp fun seed identity input output = Exists $ ParLoopCodeGen
   analysis
-  (bufferEltsR $ foldCommKernelMemory tp)
+  (bufferEltsR $ foldCommKernelMemory' tp)
   -- Initialize kernel memory
-  (\ptr envs -> foldCommInit envs tp ptr seed)
+  (\ptr envs -> foldCommInit' envs tp ptr seed)
   -- Initialize a thread
   (\_ envs -> do
     -- Store one value per simdgroup in shared memory
@@ -739,7 +739,7 @@ parCodeGenFoldCommutative _ tp fun seed identity input output = Exists $ ParLoop
     simdgroupPerThreadBlock $ do
       aggregate <- reduceFromSMem tp fun' simdgroupCount smemAll
       perSimdgroup $ do
-        foldCommFinishThread envs tp ptr fun aggregate
+        foldCommFinishThread' envs tp ptr fun aggregate
   )
   -- Code after the loop
   (\ptr envs -> do
@@ -752,7 +752,7 @@ parCodeGenFoldCommutative _ tp fun seed identity input output = Exists $ ParLoop
   )
   Nothing
   where
-    memoryTp = TupRsingle scalarTypeWord8 `TupRpair` tp
+    memoryTp = TupRsingle scalarTypeWord32 `TupRpair` tp
     analysis = mempty
       { gpuLoopScheduleAscending = False
       , gpuLoopFullWarp = False
@@ -779,9 +779,9 @@ parCodeGenChainedScan descending foldOrScan inclusiveness tp fun seed identity i
   )
   -- Initialize a thread(group)
   (\_ _ -> do
-    -- Store one value per warp in shared memory
+    -- Store one value per simdgroup in shared memory
     smemAll <- staticSharedMemTuple tp maxSimdgroups
-    idx <- threadIdxInSimdgroup >>= A.fromIntegral TypeWord32 numType
+    idx <- simdgroupIdxInThreadgroup >>= A.fromIntegral TypeWord32 numType
     -- The entry in shared memory for this warp
     smemWarp <- tupleArrayGep tp smemAll idx
     -- State of look-back
