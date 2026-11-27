@@ -102,7 +102,7 @@ scanSimdgroup dir ScanInclusive tp Nothing combine size' value = do
             LeftToRight -> A.gte singleType lane offset
             RightToLeft -> do
               source <- A.add numType lane offset
-              A.lte singleType source count
+              A.lt singleType source count
 
       sourceU <- A.fromIntegral TypeWord32 numType offset
       other <- simdShuffle (shuffleOp dir) tp acc sourceU

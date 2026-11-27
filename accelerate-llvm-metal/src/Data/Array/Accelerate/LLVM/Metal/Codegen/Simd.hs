@@ -217,9 +217,20 @@ simdBroadcastFirst = go
 simdBroadcastOp :: ScalarType a -> Operands a -> CodeGen Metal (Operands a)
 simdBroadcastOp t a 
   | Refl <- scalarTypeIsResult t =
-    call (Lam (ScalarPrimType t) "expr" $ Body (PrimType (ScalarPrimType t)) Nothing "air.simd_broadcast_first")
+    call (Lam (ScalarPrimType t) "expr" $ Body (PrimType (ScalarPrimType t)) Nothing (funcName t))
       (ArgumentsCons (op t a) [] ArgumentsNil)
       [NoUnwind, Convergent]
+  where 
+    base :: Label
+    base = "air.simd_broadcast_first"
+
+    funcName :: ScalarType a -> Label
+    funcName (SingleScalarType (NumSingleType (IntegralNumType TypeInt32)))  = base <> ".s.i32"
+    funcName (SingleScalarType (NumSingleType (IntegralNumType TypeWord32))) = base <> ".u.i32"
+    funcName (SingleScalarType (NumSingleType (IntegralNumType TypeInt16)))  = base <> ".s.i16"
+    funcName (SingleScalarType (NumSingleType (IntegralNumType TypeWord16))) = base <> ".u.i16"
+    funcName (SingleScalarType (NumSingleType (FloatingNumType TypeFloat)))  = base <> ".f32"
+    funcName _ = internalError "illegal type in simd broadcast op"
 
 -- | All threads in a SIMD-group executing the
 --  kernel, fragment, mesh, or object need to
@@ -256,7 +267,11 @@ data ShuffleOp
   | Down -- air.simd_shuffle_down
   | XOR  -- air.simd_shuffle_xor
 
-simdShuffleIdx, simdShuffleUp, simdShuffleDown, simdShuffleXOR :: TypeR a -> Operands a -> Operands Word32 -> CodeGen Metal (Operands a)
+simdShuffleIdx, simdShuffleUp, simdShuffleDown, simdShuffleXOR
+  :: TypeR a
+  -> Operands a
+  -> Operands Word32
+  -> CodeGen Metal (Operands a)
 simdShuffleIdx  = simdShuffle Idx
 simdShuffleUp   = simdShuffle Up
 simdShuffleDown = simdShuffle Down
