@@ -147,8 +147,8 @@ executeBinding env baseTp = \case
     signal <- liftIO signalNew -- sets reference count to 2: one for Signal, one for SignalResolver
     return (ValueSignal signal, ValueSignalResolver signal)
   NewRef _ -> do
-    mvar <- liftIO newEmptyMVar
-    return (ValueRef mvar, ValueOutputRef mvar)
+    r <- liftIO refNew
+    return (ValueRef r, ValueOutputRef r)
   Alloc shr tp sh -> do
     let n = size' shr $ prjVars sh env
     ValueBuffer <$> mallocDevice tp n
@@ -162,8 +162,12 @@ executeBinding env baseTp = \case
     _ -> internalError "Buffer impossible"
   RefRead ref -> case prj' (varIdx ref) env of
     ValueScalar _ _ -> internalError "Ref impossible"
-    ValueRef mvar -> do
-      value <- liftIO $ readMVar mvar
+    ValueRef r -> do
+      value <- refRead False r
+      -- TODO: Optimize for common case where next instruction is Release that
+      -- drops 'ref'. We can then use `refRead True', and avoid a
+      -- retain & direct release on ref. These reference count updates
+      -- cancel each other out.
       case reprIsSingle @Value @_ @Value value of
         Refl -> return value
   where
@@ -248,10 +252,14 @@ executeEffect env = \case
         liftIO $ putMVar eventVar event
       ValueScalar _ _ -> internalError "SignalResolver impossible"
   RefWrite refVar valueVar
-    | ValueOutputRef mvar <- prj' (varIdx refVar) env
+    | ValueOutputRef r <- prj' (varIdx refVar) env
     , value <- prj' (varIdx valueVar) env
     , Refl <- reprIsSingle @Value @_ @Value value -> do
-      liftIO $ putMVar mvar value
+      refWrite False r value
+      -- TODO: Optimize for common case where next instruction is Release that
+      -- drops 'valueVar'. We can then use `refWrite True', and avoid a
+      -- retain & direct release on valueVar. These reference count updates
+      -- cancel each other out.
     | otherwise -> internalError "Ref or scalar impossible"
   Aassert msg cond -> do
     result <- evalExp cond $ evalArrayInstr env
@@ -347,7 +355,7 @@ executeAwhile env split io step input next = do
 
   -- Set up the output variables for this iteration (and the input for the next)
   signal@(PTXSignal _ eventVar) <- liftIO signalNew
-  mvar <- liftIO newEmptyMVar
+  r <- liftIO refNew
   (output, nextInput) <- bindAwhileIO io
 
   -- Check condition when it is available
@@ -355,8 +363,8 @@ executeAwhile env split io step input next = do
     stream <- asks ptxStream
     event <- liftIO $ readMVar eventVar
     liftIO $ Event.after event stream
-    liftIO $ signalRelease signal
-    condition <- liftIO $ readMVar mvar
+    liftIO $ signalReleaseBy 1 signal
+    condition <- refRead True r
     case condition of
       ValueScalar _ c
         | c == 1 -> executeAwhile env split io step nextInput next
@@ -369,7 +377,7 @@ executeAwhile env split io step input next = do
 
   -- Execute a step
   let env' = subsetEnv (splitSubsetLeft split) env
-  executeTernaryFun env' step input (ValueSignalResolver signal, ValueOutputRef mvar) output
+  executeTernaryFun env' step input (ValueSignalResolver signal, ValueOutputRef r) output
 
 executeAwhileSeq
   :: Gamma env
@@ -384,15 +392,15 @@ executeAwhileSeq env split io step input next = do
   retain env (IdxSet.splitLeft split)
 
   -- Set up the output variables for this iteration (and the input for the next)
-  mvar <- liftIO newEmptyMVar
+  r <- liftIO refNew
   (output, nextInput) <- bindAwhileIO io
 
   -- Execute a step
   let envS = subsetEnv (splitSubsetLeft split) env
-  executeTernaryFun envS step input (ValueOutputRef mvar) output
+  executeTernaryFun envS step input (ValueOutputRef r) output
 
   -- Check condition
-  condition <- liftIO $ readMVar mvar
+  condition <- refRead True r
   case condition of
     ValueScalar _ c
       | c == 1 -> executeAwhileSeq env split io step nextInput next
@@ -406,8 +414,8 @@ bindAwhileIO InputOutputRsignal = do
   signal <- liftIO signalNew
   return (ValueSignalResolver signal, ValueSignal signal)
 bindAwhileIO (InputOutputRref _) = do
-  mvar <- liftIO newEmptyMVar
-  return (ValueOutputRef mvar, ValueRef mvar)
+  r <- liftIO refNew
+  return (ValueOutputRef r, ValueRef r)
 bindAwhileIO (InputOutputRpair io1 io2) = do
   (output1, input1) <- bindAwhileIO io1
   (output2, input2) <- bindAwhileIO io2
@@ -436,31 +444,16 @@ executeSplitRelease env split subLeft = do
     , subsetEnv (splitSubsetRight split) env )
 
 release :: Gamma env -> IdxSet env -> Par ()
-release env set = IdxSet.envForEach env set releaseValue
-
-releaseValue :: Value t -> Par ()
-releaseValue = \case
-  ValueSignal s ->
-    liftIO $ signalRelease s
-  ValueSignalResolver s ->
-    liftIO $ signalRelease s
-  _ -> return () -- TODO: Handle reference counts of other objects
+release env set = IdxSet.envForEach env set $ releaseValueBy 1
 
 retain :: Gamma env -> IdxSet env -> Par ()
 retain env set = IdxSet.envForEach env set $ retainValueBy 1
-
-retainValueBy :: Int -> Value t -> Par ()
-retainValueBy refs = \case
-  ValueSignal s ->
-    liftIO $ signalRetainBy refs s
-  ValueSignalResolver s ->
-    liftIO $ signalRetainBy refs s
-  _ -> return () -- TODO: Handle reference counts of other objects
 
 -- | Returns whether values of this type track a reference count
 needsRC :: BaseR t -> Bool
 needsRC = \case
   BaseRground (GroundRscalar _) -> False
+  -- TODO: Make more accurate, more types do not need RC
   _ -> True
 
 executeAwhileInitial :: Gamma envI -> Split True env envI env' -> BaseVars envI t -> Par ()
@@ -487,7 +480,7 @@ executeBind env lhs values = do
     releaseValues (TupRpair t1 t2) (v1, v2) = releaseValues t1 v1 >> releaseValues t2 v2
     releaseValues (TupRsingle t) v
       | Refl <- reprIsSingle @BaseR @s @Value t
-      = releaseValue v
+      = releaseValueBy 1 v
 
 {- -- Skeleton implementation
 -- -----------------------
