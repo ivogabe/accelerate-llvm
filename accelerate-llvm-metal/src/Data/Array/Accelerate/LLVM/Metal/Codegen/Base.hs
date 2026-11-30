@@ -84,19 +84,19 @@ type KernelType env
   -> Ptr Word32
   -- Ptr to kernel memory
   -> Ptr Word8
-  -- air.thread_position_in_grid, called tpig
+  -- air.thread_position_in_grid
   -> Word32
-  -- air.thread_index_in_simdgroup, called tidxitg
+  -- air.thread_index_in_simdgroup
   -> Word32
-  -- air.simdgroup_index_in_threadgroup, called smdgidxitg
+  -- air.simdgroup_index_in_threadgroup
   -> Word32
-  -- air.threads_per_simdgroup, called tpsmdg
+  -- air.threads_per_simdgroup
   -> Word32
-  -- air.threads_per_simdgroup, called tptg
+  -- air.threads_per_simdgroup
   -> Word32
-  -- air.threads_per_grid, called tpg
+  -- air.threads_per_grid
   -> Word32
-  -- air.simdgroups_per_threadgroup, called smdgptg
+  -- air.simdgroups_per_threadgroup
   -> Word32
   -- air.threadgroups_per_grid
   -> Word32
@@ -170,13 +170,13 @@ lr :: Name Word32 -> CodeGen Metal (Operands Word32)
 lr = pure . OP_Word32 . LocalReference (PrimType primType)
 
 threadPosInGrid, threadIdxInSimdgroup, simdgroupIdxInThreadgroup, threadsPerSimdgroup, threadsPerThreadgroup, threadsPerGrid, simdgroupsPerThreadgroup, threadgroupsPerGrid :: CodeGen Metal (Operands Word32)
-threadPosInGrid           = lr "tpig"
-threadIdxInSimdgroup      = lr "tidxitg"
-simdgroupIdxInThreadgroup = lr "smdgidxitg"
-threadsPerSimdgroup       = lr "tpsmdg"
-threadsPerThreadgroup     = lr "tptg"
-threadsPerGrid            = lr "tpg"
-simdgroupsPerThreadgroup  = lr "smdgptg"
+threadPosInGrid           = lr "thread_position_in_grid"
+threadIdxInSimdgroup      = lr "thread_index_in_simdgroup"
+simdgroupIdxInThreadgroup = lr "simdgroup_index_in_threadgroup"
+threadsPerSimdgroup       = lr "threads_per_simdgroup"
+threadsPerThreadgroup     = lr "threads_per_threadgroup"
+threadsPerGrid            = lr "threads_per_grid"
+simdgroupsPerThreadgroup  = lr "simdgroups_per_threadgroup"
 threadgroupsPerGrid       = lr "threadgroups_per_grid"
 
 perSimdgroup' :: TypeR e -> CodeGen Metal (Operands e) -> CodeGen Metal (Operands e)

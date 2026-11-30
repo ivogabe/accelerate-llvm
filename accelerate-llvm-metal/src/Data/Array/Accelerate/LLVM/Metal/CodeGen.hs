@@ -146,13 +146,13 @@ makeKernel name env =
       ( LLVM.Lam (PtrPrimType envType (AddrSpace 2)) "env"
       . LLVM.Lam (PtrPrimType (primType @Word32) (AddrSpace 1)) "locks_array"
       . LLVM.Lam (PtrPrimType (primType @Word8)  (AddrSpace 1)) "kernel_data"
-      . LLVM.Lam primType "tpig"
-      . LLVM.Lam primType "tidxitg"
-      . LLVM.Lam primType "smdgidxitg"
-      . LLVM.Lam primType "tpsmdg"
-      . LLVM.Lam primType "tptg"
-      . LLVM.Lam primType "tpg"
-      . LLVM.Lam primType "smdgptg"
+      . LLVM.Lam primType "thread_position_in_grid"
+      . LLVM.Lam primType "thread_index_in_simdgroup"
+      . LLVM.Lam primType "simdgroup_index_in_threadgroup"
+      . LLVM.Lam primType "threads_per_simdgroup"
+      . LLVM.Lam primType "threads_per_threadgroup"
+      . LLVM.Lam primType "threads_per_grid"
+      . LLVM.Lam primType "simdgroups_per_threadgroup"
       . LLVM.Lam primType "threadgroups_per_grid"
       )
       (do typedef "Env" (downcast (skipTypeAlias envType)) >> extractEnv >> body)
@@ -317,75 +317,68 @@ descFuncAttributes env envTp = do
     -- I do not think this is likely, but may be worth checking.
     -- This can be mitigated by checking if a kernel is instantiated which needs any of these attributes
 
-    -- !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tpig"}
-    tpig <- addMetadata $ const
+    thread_position_in_grid <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 3
       , Just $ MetadataStringOperand "air.thread_position_in_grid"
       , Just $ MetadataStringOperand "air.arg_type_name"
       , Just $ MetadataStringOperand "uint"
       , Just $ MetadataStringOperand "air.arg_name"
-      , Just $ MetadataStringOperand "tpig"
+      , Just $ MetadataStringOperand "thread_position_in_grid"
       ]
 
-    -- !{i32 3, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tidxitg"}
-    tidxitg <- addMetadata $ const
+    thread_index_in_simdgroup <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 4
       , Just $ MetadataStringOperand "air.thread_index_in_simdgroup"
       , Just $ MetadataStringOperand "air.arg_type_name"
       , Just $ MetadataStringOperand "uint"
       , Just $ MetadataStringOperand "air.arg_name"
-      , Just $ MetadataStringOperand "tidxitg"
+      , Just $ MetadataStringOperand "thread_index_in_simdgroup"
       ]
-    -- !{i32 4, !"air.simdgroup_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"smdgidxitg"}
-    smdgidxitg <- addMetadata $ const
+
+    simdgroup_index_in_threadgroup <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 5
       , Just $ MetadataStringOperand "air.simdgroup_index_in_threadgroup"
       , Just $ MetadataStringOperand "air.arg_type_name"
       , Just $ MetadataStringOperand "uint"
       , Just $ MetadataStringOperand "air.arg_name"
-      , Just $ MetadataStringOperand "smdgidxitg"
+      , Just $ MetadataStringOperand "simdgroup_index_in_threadgroup"
       ]
-    -- !16 = !{i32 5, !"air.threads_per_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tpsmdg"}
-    tpsmdg <- addMetadata $ const
+    threads_per_simdgroup <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 6
       , Just $ MetadataStringOperand "air.threads_per_simdgroup"
       , Just $ MetadataStringOperand "air.arg_type_name"
       , Just $ MetadataStringOperand "uint"
       , Just $ MetadataStringOperand "air.arg_name"
-      , Just $ MetadataStringOperand "tpsmdg"
+      , Just $ MetadataStringOperand "threads_per_simdgroup"
       ]
 
-    -- !{i32 6, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tptg"}
-    tptg <- addMetadata $ const
+    threads_per_threadgroup <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 7
       , Just $ MetadataStringOperand "air.threads_per_threadgroup"
       , Just $ MetadataStringOperand "air.arg_type_name"
       , Just $ MetadataStringOperand "uint"
       , Just $ MetadataStringOperand "air.arg_name"
-      , Just $ MetadataStringOperand "tptg"
+      , Just $ MetadataStringOperand "threads_per_threadgroup"
       ]
 
-    -- !{i32 6, !"air.threads_per_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tpg"}
-    tpg <- addMetadata $ const
+    threads_per_grid <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 8
       , Just $ MetadataStringOperand "air.threads_per_grid"
       , Just $ MetadataStringOperand "air.arg_type_name"
       , Just $ MetadataStringOperand "uint"
       , Just $ MetadataStringOperand "air.arg_name"
-      , Just $ MetadataStringOperand "tpg"
+      , Just $ MetadataStringOperand "threads_per_grid"
       ]
 
-    -- !{i32 7, !"air.simdgroups_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"smdgptg"}
-    smdgptg <- addMetadata $ const
+    simdgroups_per_threadgroup <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 9
       , Just $ MetadataStringOperand "air.simdgroups_per_threadgroup"
       , Just $ MetadataStringOperand "air.arg_type_name"
       , Just $ MetadataStringOperand "uint"
       , Just $ MetadataStringOperand "air.arg_name"
-      , Just $ MetadataStringOperand "smdgptg"
+      , Just $ MetadataStringOperand "simdgroups_per_threadgroup"
       ]
 
-    -- !{i32 7, !"air.simdgroups_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"threadgroups_per_grid"}
     threadgroups_per_grid <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 10
       , Just $ MetadataStringOperand "air.threadgroups_per_grid"
@@ -395,7 +388,19 @@ descFuncAttributes env envTp = do
       , Just $ MetadataStringOperand "threadgroups_per_grid"
       ]
 
-    pure [env, locksArray, memoryArray, tpig, tidxitg, smdgidxitg, tpsmdg, tptg, tpg, smdgptg, threadgroups_per_grid]
+    pure
+      [ env
+      , locksArray
+      , memoryArray
+      , thread_position_in_grid
+      , thread_index_in_simdgroup
+      , simdgroup_index_in_threadgroup
+      , threads_per_simdgroup
+      , threads_per_threadgroup
+      , threads_per_grid
+      , simdgroups_per_threadgroup
+      , threadgroups_per_grid
+      ]
 
 buildInnerArgBuff :: Env AccessGroundR env -> CodeGen Metal MetadataNodeID
 buildInnerArgBuff env = do
