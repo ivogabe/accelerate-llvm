@@ -458,7 +458,7 @@ parCodeGenChainedScan descending foldOrScan inclusiveness tp fun seed identity i
   (\_ (_, smemWarp, _, _) _ envs -> do
     case identity of
       Nothing -> return ()
-      Just identity' -> perThreadBlock $ do
+      Just identity' -> perWarp $ do
         value <- llvmOfExp (compileArrayInstrEnvs envs) identity'
         tupleStore tp smemWarp value
   )
