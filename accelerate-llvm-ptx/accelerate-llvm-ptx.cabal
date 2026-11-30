@@ -123,6 +123,7 @@ Library
   build-depends:
         , accelerate                    == 1.4.*
         , accelerate-llvm               == 1.4.*
+        , atomic-primops                >= 0.8.8
         , bytestring                    >= 0.11.5.3
         , containers                    >= 0.6.7 && < 0.9
         , cuda                          >= 0.10
