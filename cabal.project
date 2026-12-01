@@ -41,4 +41,4 @@ source-repository-package
 source-repository-package
   type:     git
   location: https://github.com/ivogabe/accelerate.git
-  tag:      c311e269cdef132901f4f3c2d394d47a4b5d24e6
+  tag:      772a3a4f45679b873f600c59670e99966750945a

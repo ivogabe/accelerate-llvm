@@ -50,7 +50,7 @@ extra-deps:
   # Comment out the following when developing the accelerate package locally.
 
   - git: https://github.com/ivogabe/accelerate.git
-    commit: 'c311e269cdef132901f4f3c2d394d47a4b5d24e6'
+    commit: '772a3a4f45679b873f600c59670e99966750945a'
 
   # Uncomment the following when developing the accelerate package locally,
   # adjusting paths if necessary.
