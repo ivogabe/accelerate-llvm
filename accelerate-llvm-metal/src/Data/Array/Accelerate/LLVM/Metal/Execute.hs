@@ -25,8 +25,6 @@ import Data.Array.Accelerate.AST.LeftHandSide
   ( LeftHandSide(..), lhsToTupR )
 import Data.Array.Accelerate.AST.Schedule (IOFun)
 import Data.Array.Accelerate.AST.Schedule.Uniform
-  ( UniformScheduleFun(..), UniformSchedule, Effect(..), UniformSchedule' (..), InputOutputR (..), Output, PrimBool, OutputRef )
-import Data.Array.Accelerate.AST.Var (Var(..))
 
 import Data.Array.Accelerate.LLVM.Metal.Array.Data (MetalBuffer(..), withBuffer, withOptionalBuffer)
 import Data.Array.Accelerate.LLVM.Metal.Context (withContext, Context)
@@ -73,7 +71,7 @@ execute env = \case
   Effect effect next -> do
     executeEffect env effect
     execute env next
-  Acond (Var _ idx) yes no next -> do
+  Acond (Var _ idx) SplitDefault yes no next -> do
     case prj' idx env of
       ValueScalar _ condition ->
         execute env (if condition == 1 then yes else no)
@@ -81,8 +79,8 @@ execute env = \case
   Spawn SplitDefault l r -> do
     spawnPar (execute env l)
     execute env r
-  Awhile io step initial next -> executeAwhile env io step (prjVars initial env) next
-  AwhileSeq io step initial next -> executeAwhileSeq env io step (prjVars initial env) next
+  Awhile SplitDefault SplitDefault io step initial next -> executeAwhile env io step (prjVars initial env) next
+  AwhileSeq SplitDefault SplitDefault io step initial next -> executeAwhileSeq env io step (prjVars initial env) next
 
 executeEffect :: Gamma env -> Effect MetalKernel env -> Par ()
 executeEffect env = \case
@@ -139,10 +137,10 @@ withKernelMemory
   -> Int
   -> (Maybe MetalBuffer -> IO a)
   -> IO a
-withKernelMemory context bytes action
-  | bytes < 0 = internalError "Negative kernel memory size"
-  | bytes == 0 = action Nothing
-  | otherwise = Buffer.withNewBuffer context bytes (action . Just)
+withKernelMemory context bs action
+  | bs < 0 = internalError "Negative kernel memory size"
+  | bs == 0 = action Nothing
+  | otherwise = Buffer.withNewBuffer context bs (action . Just)
 
 -- launches a kernel
 launch

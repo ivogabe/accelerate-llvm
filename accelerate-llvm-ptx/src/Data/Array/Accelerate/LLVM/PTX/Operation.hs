@@ -19,17 +19,19 @@ module Data.Array.Accelerate.LLVM.PTX.Operation
 
 import Data.Array.Accelerate.AST.Exp
 import Data.Array.Accelerate.AST.Operation
+import Data.Array.Accelerate.AST.Kernel
 import Data.Array.Accelerate.AST.Partitioned
 import Data.Array.Accelerate.Analysis.Hash.Exp
 import Data.Array.Accelerate.Analysis.Hash.Operation
 import Data.Array.Accelerate.Backend
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.Graph
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.Labels
-
-import Data.Array.Accelerate.Representation.Array (ArrayR(..))
 import Data.Array.Accelerate.Trafo.Operation.Bounds
+import Data.Array.Accelerate.Representation.Array
 import Data.Array.Accelerate.Representation.Shape (ShapeR (..), rank)
-import Data.Array.Accelerate.Representation.Type (TypeR, TupR (..))
+import Data.Array.Accelerate.Representation.Ground
+import Data.Array.Accelerate.Representation.Type
+import Data.Array.Accelerate.Sugar.Foreign as Sugar
 import Data.Array.Accelerate.Type
 import Data.Array.Accelerate.Analysis.Match
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.LinearConstraint
@@ -42,66 +44,118 @@ import Data.Array.Accelerate.Trafo.Exp.Substitution
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.ConstraintLanguage (Constraint (..))
 
 import Control.Monad.State.Strict
+import Data.Typeable
+import Data.ByteString.Builder
+import Data.String
+import Control.DeepSeq
+import qualified Foreign.CUDA.Ptr as CUDA
+import qualified Foreign.CUDA.Driver.Stream as CUDA
 
-data PTXOp t where
-  PTXMap       :: PTXOp (Fun' (s -> t)    -> In sh s -> Out sh  t -> ())
-  PTXBackpermute :: PTXOp (Fun' (sh' -> sh) -> In sh t -> Out sh' t -> ())
-  PTXGenerate  :: PTXOp (Fun' (sh -> t)              -> Out sh  t -> ())
-  PTXPermute   :: PTXOp (Fun' (e -> e -> e)
-                         -> Mut sh' e
-                         -> In sh (PrimMaybe (sh', e))
-                         -> ())
-  PTXPermute'  :: PTXOp (Mut sh' e
-                         -> In sh (PrimMaybe (sh', e))
-                         -> ())
-  PTXScan      :: Direction
-               -> PTXOp (Fun' (e -> e -> e)
-                         -> Exp' e
-                         -> In (sh, Int) e
-                         -> Out (sh, Int) e
-                         -> ())
-  PTXScan1     :: Direction
-               -> PTXOp (Fun' (e -> e -> e)
-                         -> In (sh, Int) e
-                         -> Out (sh, Int) e
-                         -> ())
-  PTXScan'     :: Direction
-               -> PTXOp (Fun' (e -> e -> e)
-                         -> Exp' e
-                         -> In (sh, Int) e
-                         -> Out (sh, Int) e
-                         -> Out sh e
-                         -> ())
-  PTXFold      :: PTXOp (Fun' (e -> e -> e)
-                         -> Exp' e
-                         -> In (sh, Int) e
-                         -> Out sh e
-                         -> ())
-  PTXFold1     :: PTXOp (Fun' (e -> e -> e)
-                         -> In (sh, Int) e
-                         -> Out sh e
-                         -> ())
+data PTXOp (b :: IsFusible) t where
+  PTXMap       :: PTXOp Fusible (Fun' (s -> t)
+                              -> In sh s
+                              -> Out sh  t -> ())
+  PTXBackpermute
+               :: PTXOp Fusible (Fun' (sh' -> sh)
+                              -> In sh t
+                              -> Out sh' t -> ())
+  PTXGenerate  :: PTXOp Fusible (Fun' (sh -> t)
+                              -> Out sh  t -> ())
+  PTXPermute   :: PTXOp Fusible (Fun' (e -> e -> e)
+                              -> Mut sh' e
+                              -> In sh (PrimMaybe (sh', e))
+                              -> ())
+  PTXPermute'  :: PTXOp Fusible (Mut sh' e
+                              -> In sh (PrimMaybe (sh', e))
+                              -> ())
+  PTXScan      :: !Direction
+               -> PTXOp Fusible (Fun' (e -> e -> e)
+                              -> Exp' e
+                              -> In (sh, Int) e
+                              -> Out (sh, Int) e
+                              -> ())
+  PTXScan1     :: !Direction
+               -> PTXOp Fusible (Fun' (e -> e -> e)
+                              -> In (sh, Int) e
+                              -> Out (sh, Int) e
+                              -> ())
+  PTXScan'     :: !Direction
+               -> PTXOp Fusible (Fun' (e -> e -> e)
+                              -> Exp' e
+                              -> In (sh, Int) e
+                              -> Out (sh, Int) e
+                              -> Out sh e
+                              -> ())
+  PTXFold      :: PTXOp Fusible (Fun' (e -> e -> e)
+                              -> Exp' e
+                              -> In (sh, Int) e
+                              -> Out sh e
+                              -> ())
+  PTXFold1     :: PTXOp Fusible (Fun' (e -> e -> e)
+                              -> In (sh, Int) e
+                              -> Out sh e
+                              -> ())
 
-instance PrettyOp PTXOp where
-  prettyOp PTXMap         = "map"
-  prettyOp PTXBackpermute = "backpermute"
-  prettyOp PTXGenerate    = "generate"
-  prettyOp PTXPermute     = "permute"
-  prettyOp PTXPermute'    = "permuteUnique"
-  prettyOp (PTXScan dir) = case dir of
+  PTXForeign   :: !String
+               -> !Bool -- whether this operation allows in-place updates
+               -> !(ForeignAfun (SFunToEnv (FirstOrderSArgs f)))
+               -> PTXOp NonFusible f
+
+type ForeignAfun env = CUDA.Stream -> ForeignArgs env -> IO ForeignCleanup
+
+type family ForeignArgs f where
+  ForeignArgs () = ()
+  ForeignArgs (env, a) = (ForeignArgs env, ForeignArg a)
+
+type family ForeignArg a where
+  ForeignArg (Buffer e) = CUDA.DevicePtr e
+  ForeignArg e = e
+
+foreignArgScalar :: ScalarType e -> ForeignArg e :~: e
+foreignArgScalar (VectorScalarType _) = Refl
+foreignArgScalar (SingleScalarType (NumSingleType tp)) = case tp of
+  IntegralNumType t -> case t of
+    TypeInt    -> Refl
+    TypeInt8   -> Refl
+    TypeInt16  -> Refl
+    TypeInt32  -> Refl
+    TypeInt64  -> Refl
+    TypeWord   -> Refl
+    TypeWord8  -> Refl
+    TypeWord16 -> Refl
+    TypeWord32 -> Refl
+    TypeWord64 -> Refl
+  FloatingNumType t -> case t of
+    TypeHalf   -> Refl
+    TypeFloat  -> Refl
+    TypeDouble -> Refl
+
+data ForeignCleanup = ForeignCleanup (Maybe (IO ()))
+
+instance PrettyOperation PTXOp where
+  prettyOperation PTXMap         = "map"
+  prettyOperation PTXBackpermute = "backpermute"
+  prettyOperation PTXGenerate    = "generate"
+  prettyOperation PTXPermute     = "permute"
+  prettyOperation PTXPermute'    = "permuteUnique"
+  prettyOperation (PTXScan dir) = case dir of
     LeftToRight -> "scanl"
     RightToLeft -> "scanr"
-  prettyOp (PTXScan1 dir) = case dir of
+  prettyOperation (PTXScan1 dir) = case dir of
     LeftToRight -> "scanl1"
     RightToLeft -> "scanr1"
-  prettyOp (PTXScan' dir) = case dir of
+  prettyOperation (PTXScan' dir) = case dir of
     LeftToRight -> "scanl'"
     RightToLeft -> "scanr'"
-  prettyOp PTXFold        = "fold"
-  prettyOp PTXFold1       = "fold1"
+  prettyOperation PTXFold        = "fold"
+  prettyOperation PTXFold1       = "fold1"
+  prettyOperation (PTXForeign name _ _) = fromString $ "foreign." ++ name
 
-instance NFData' PTXOp where
-  rnf' !_ = ()
+instance NFDataOp PTXOp where
+  -- All fields of PTXOp constructors are strict. We only need to explicitly
+  -- handle the String in PTXForeign here.
+  rnfOp (PTXForeign name _ _) = rnf name
+  rnfOp !_ = ()
 
 instance OperationBounds PTXOp where
   boundsOptimizeOp = \case
@@ -116,19 +170,24 @@ instance OperationBounds PTXOp where
     _ -> boundsOptimizeOpDefault
 
 instance LowerAcc PTXOp where
-  mkMap         a b c   = Exec PTXMap         (a :>: b :>: c :>:       ArgsNil)
-  mkBackpermute a b c   = Exec PTXBackpermute (a :>: b :>: c :>:       ArgsNil)
-  mkGenerate    a b     = Exec PTXGenerate    (a :>: b :>:             ArgsNil)
+  mkMap         a b c   = Exec (ExecOp FusibleR PTXMap)         (a :>: b :>: c :>:       ArgsNil)
+  mkBackpermute a b c   = Exec (ExecOp FusibleR PTXBackpermute) (a :>: b :>: c :>:       ArgsNil)
+  mkGenerate    a b     = Exec (ExecOp FusibleR PTXGenerate)    (a :>: b :>:             ArgsNil)
   mkScan dir f (Just seed) i@(ArgArray In (ArrayR _shr _ty) _sh _buf) o
-    = Exec (PTXScan dir) (f :>: seed :>: i :>: o :>: ArgsNil)
+    = Exec (ExecOp FusibleR $ PTXScan dir) (f :>: seed :>: i :>: o :>: ArgsNil)
   mkScan dir f Nothing i@(ArgArray In (ArrayR _shr _ty) _sh _buf) o
-    = Exec (PTXScan1 dir) (f :>: i :>: o :>: ArgsNil)
+    = Exec (ExecOp FusibleR $ PTXScan1 dir) (f :>: i :>: o :>: ArgsNil)
   mkScan' dir f seed i@(ArgArray In (ArrayR _shr _ty) _sh _buf) o1 o2
-    = Exec (PTXScan' dir) (f :>: seed :>: i :>: o1 :>: o2 :>: ArgsNil)
-  mkPermute (Just a) b c = Exec PTXPermute (a :>: b :>: c :>: ArgsNil)
-  mkPermute Nothing a b = Exec PTXPermute' (a :>: b :>: ArgsNil)
-  mkFold a (Just seed) b c = Exec PTXFold (a :>: seed :>: b :>: c :>: ArgsNil)
-  mkFold a Nothing b c = Exec PTXFold1 (a :>: b :>: c :>: ArgsNil)
+    = Exec (ExecOp FusibleR $ PTXScan' dir) (f :>: seed :>: i :>: o1 :>: o2 :>: ArgsNil)
+  mkPermute (Just a) b c = Exec (ExecOp FusibleR PTXPermute) (a :>: b :>: c :>: ArgsNil)
+  mkPermute Nothing a b = Exec (ExecOp FusibleR PTXPermute') (a :>: b :>: ArgsNil)
+  mkFold a (Just seed) b c = Exec (ExecOp FusibleR PTXFold) (a :>: seed :>: b :>: c :>: ArgsNil)
+  mkFold a Nothing b c = Exec (ExecOp FusibleR PTXFold1) (a :>: b :>: c :>: ArgsNil)
+
+  mkForeign _ (ff :: asm (as -> bs)) as
+    | Just Refl        <- eqT @asm @ForeignAcc
+    , ForeignAcc _ asm <- ff = Just $ asm as
+    | otherwise              = Nothing
 
 instance SimplifyOperation PTXOp where
   detectCopy PTXMap         = detectMapCopies
@@ -155,6 +214,11 @@ instance EncodeOperation PTXOp where
   encodeOperation (PTXScan' RightToLeft) = intHost $(hashQ ("Scanr'" :: String))
   encodeOperation PTXFold        = intHost $(hashQ ("Fold" :: String))
   encodeOperation PTXFold1       = intHost $(hashQ ("Fold1" :: String))
+  encodeOperation (PTXForeign name inplace' _fun) =
+    intHost $(hashQ ("Foreign" :: String))
+      <> (int8 $ if inplace' then 1 else 0)
+      <> intHost (length name)
+      <> stringUtf8 name
 
 instance SetOpIndices PTXOp where
   setOpIndices _ PTXGenerate _ idxArgs = Just $ Right idxArgs -- Generate has no In arrays
@@ -245,10 +309,9 @@ instance SetOpIndices PTXOp where
 instance MakesILP PTXOp where
   type BackendArg PTXOp = Int -- direction: used to separate clusters later, preventing accidental horizontal fusion of backpermutes
   defaultBA = 0
-  data BackendClusterArg PTXOp a = BCAN
 
   mkGraph :: Node Comp
-          -> PTXOp args
+          -> PTXOp Fusible args
           -> LabelledArgs env args
           -> State (BackendGraphState PTXOp env) ()
   mkGraph c@(Node _i _) PTXBackpermute (_fun :>: L _ lIn :>: L _ lOut :>: ArgsNil) = do
@@ -362,32 +425,27 @@ instance MakesILP PTXOp where
     fusionILP.bounds %= (<> defaultBounds bsIn c bsOut)
     -- Not the same shape, so no in-place paths.
 
+  opInplace (PTXForeign _ inplace' _) = inplace'
+
   labelLabelledArg :: Solution -> Node Comp -> LabelledArg env a -> LabelledArgOp PTXOp env a
   labelLabelledArg vars c (L x@(ArgArray In  _ _ _) y) = LOp x y (vars M.! ReadDir  (getLabelArrDep y) c)
   labelLabelledArg vars c (L x@(ArgArray Out _ _ _) y) = LOp x y (vars M.! WriteDir c (getLabelArrDep y))
   labelLabelledArg _ _ (L x y) = LOp x y 0
 
-  getClusterArg :: LabelledArgOp PTXOp env a -> BackendClusterArg PTXOp a
-  getClusterArg (LOp _ _ _) = BCAN
   -- For each label: If the output is manifest, then its direction is negative (i.e. not in a backpermuted order)
   finalize :: FusionGraph -> [Constraint]
   finalize g = map NegativeDirIfManifest $ S.toList $ g^.writeEdges
-
-  encodeBackendClusterArg (BCAN) = intHost $(hashQ ("BCAN" :: String))
-
-  combineBackendClusterArg = error "TODO WALL: NO EXPLICIT IMPLEMENTATION"
 
 defaultBounds :: Nodes GVal -> Node Comp -> Nodes GVal -> Bounds
 defaultBounds bsIn c bsOut = foldMap (lower (-2) . (`ReadDir` c)) bsIn
                           <> foldMap (lower (-2) . WriteDir c) bsOut
 
-instance NFData' (BackendClusterArg PTXOp) where
-  rnf' !_ = ()
+-- | Foreign functions in the PTX backend.
+--
+data ForeignAcc f where
+  ForeignAcc :: String
+             -> (forall env. GroundVars env (LoweredArrays as) -> OperationAcc PTXOp env (LoweredArrays bs))
+             -> ForeignAcc (as -> bs)
 
-instance ShrinkArg (BackendClusterArg PTXOp) where
-  shrinkArg _ BCAN = BCAN
-  deadArg BCAN = BCAN
-
-shrToTypeR :: ShapeR sh -> TypeR sh
-shrToTypeR ShapeRz = TupRunit
-shrToTypeR (ShapeRsnoc shr) = TupRpair (shrToTypeR shr) (TupRsingle scalarType)
+instance Sugar.Foreign ForeignAcc where
+  strForeign (ForeignAcc s _) = s

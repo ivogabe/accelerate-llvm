@@ -71,7 +71,7 @@ data MetalCode env = MetalCode
 codegen :: forall env args.
            String
         -> Env AccessGroundR env
-        -> Clustered MetalOp args
+        -> Cluster MetalOp args
         -> Args env args
         -> LLVM Metal (MetalCode env)
 codegen name env cluster args
@@ -81,7 +81,7 @@ codegen name env cluster args
     then codegenDim1 name env flat
     else codegenIndependent name env flat independentLoopDepth
   where
-    flat = toFlatClustered cluster args
+    flat = toFlatCluster cluster args
     independentLoopDepth = flatClusterIndependentLoopDepth flat
     loopDepth = flatClusterLoopDepth flat
 
@@ -249,7 +249,7 @@ descFuncAttributes env envTp = do
 
     let (sz, al) = primSizeAlignment envTp
 
-    env <- addMetadata $ const $ map Just
+    environment <- addMetadata $ const $ map Just
       [ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 0
       , MetadataStringOperand "air.indirect_buffer"
       , MetadataStringOperand "air.buffer_size"
@@ -384,7 +384,7 @@ descFuncAttributes env envTp = do
       ]
 
     pure
-      [ env
+      [ environment
       , locksArray
       , memoryArray
       , thread_position_in_grid
@@ -482,7 +482,7 @@ buildEnvDesc (Push env arg@(AccessGroundRbuffer m t)) = do
 opCodeGen
   :: FlatOp MetalOp env idxEnv
   -> (LoopDepth, OpCodeGen Metal MetalOp env idxEnv)
-opCodeGen flatOp@(FlatOp op args idxArgs) = case op of
+opCodeGen flatOp@(FlatOp oper args idxArgs) = case oper of
   MetalGenerate -> defaultCodeGenGenerate args idxArgs
   MetalMap -> defaultCodeGenMap args idxArgs
   MetalBackpermute -> defaultCodeGenBackpermute args idxArgs

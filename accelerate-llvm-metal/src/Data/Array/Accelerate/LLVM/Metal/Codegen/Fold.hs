@@ -44,7 +44,6 @@ reduceSimdgroup tp combine size value = do
       next  <- A.add numType lane offset
       valid <- A.lt singleType next count
 
-      source <- A.select indexR valid next lane
       sourceU <- A.fromIntegral TypeWord32 numType offset
 
       other <- simdShuffleDown tp acc sourceU

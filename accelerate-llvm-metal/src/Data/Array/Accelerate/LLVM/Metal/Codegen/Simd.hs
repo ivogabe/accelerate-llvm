@@ -79,7 +79,7 @@ simdAny (OP_Bool p) = call (Lam BoolPrimType "expr" $ Body (PrimType BoolPrimTyp
   [NoUnwind, Convergent]
 
 -- | Broadcasts data from the first active thread
---  (the active thread with the smallest index)
+--   (the active thread with the smallest index)
 --  in the SIMD-group to all active threads.
 simdBroadcastFirst :: TypeR a -> Operands a -> CodeGen Metal (Operands a)
 simdBroadcastFirst = go
@@ -238,7 +238,7 @@ simdBroadcastOp t a
 --  continue execution beyond the
 --  simdgroup_barrier.
 --  
---  When generating the LLVM code for:
+--  When generating the LLVM code for this Metal snippet:
 --    simdgroup_barrier(mem_flags::mem_threadgroup);
 --  it emits:
 --    tail call void @air.simdgroup.barrier(i32 2, i32 4)
@@ -251,7 +251,8 @@ simdgroupBarrier = void $ call (Lam primType "flags" $ Lam primType "scope" $ Bo
 --  kernel, fragment, mesh, or object need to
 --  execute this function before any thread can
 --  continue execution beyond the threadgroup_barrier.
---  When generating the LLVM code for:
+--
+--  When generating the LLVM code for this Metal snippet:
 --    threadgroup_barrier(mem_flags::mem_threadgroup);
 --  it emits:
 --    tail call void @air.wg.barrier(i32 2, i32 1)

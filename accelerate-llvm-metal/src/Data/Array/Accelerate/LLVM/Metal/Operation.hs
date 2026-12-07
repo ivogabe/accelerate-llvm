@@ -12,6 +12,7 @@
 {-# LANGUAGE TypeOperators       #-}
 {-# LANGUAGE ViewPatterns        #-}
 {-# LANGUAGE TupleSections       #-}
+{-# LANGUAGE DataKinds #-}
 
 
 module Data.Array.Accelerate.LLVM.Metal.Operation
@@ -43,65 +44,65 @@ import Data.Array.Accelerate.Trafo.Exp.Substitution
 
 import Control.Monad.State.Strict
 
-data MetalOp t where
-  MetalMap       :: MetalOp (Fun' (s -> t)    -> In sh s -> Out sh  t -> ())
-  MetalBackpermute :: MetalOp (Fun' (sh' -> sh) -> In sh t -> Out sh' t -> ())
-  MetalGenerate  :: MetalOp (Fun' (sh -> t)              -> Out sh  t -> ())
-  MetalPermute   :: MetalOp (Fun' (e -> e -> e)
+data MetalOp (fusible :: IsFusible) t where
+  MetalMap         :: MetalOp Fusible (Fun' (s -> t)    -> In sh s -> Out sh  t -> ())
+  MetalBackpermute :: MetalOp Fusible (Fun' (sh' -> sh) -> In sh t -> Out sh' t -> ())
+  MetalGenerate    :: MetalOp Fusible (Fun' (sh -> t)              -> Out sh  t -> ())
+  MetalPermute     :: MetalOp Fusible (Fun' (e -> e -> e)
                          -> Mut sh' e
                          -> In sh (PrimMaybe (sh', e))
                          -> ())
-  MetalPermute'  :: MetalOp (Mut sh' e
+  MetalPermute'    :: MetalOp Fusible (Mut sh' e
                          -> In sh (PrimMaybe (sh', e))
                          -> ())
-  MetalScan      :: Direction
-               -> MetalOp (Fun' (e -> e -> e)
+  MetalScan        :: Direction
+                   -> MetalOp Fusible (Fun' (e -> e -> e)
                          -> Exp' e
                          -> In (sh, Int) e
                          -> Out (sh, Int) e
                          -> ())
   MetalScan1     :: Direction
-               -> MetalOp (Fun' (e -> e -> e)
+               -> MetalOp Fusible (Fun' (e -> e -> e)
                          -> In (sh, Int) e
                          -> Out (sh, Int) e
                          -> ())
   MetalScan'     :: Direction
-               -> MetalOp (Fun' (e -> e -> e)
+               -> MetalOp Fusible (Fun' (e -> e -> e)
                          -> Exp' e
                          -> In (sh, Int) e
                          -> Out (sh, Int) e
                          -> Out sh e
                          -> ())
-  MetalFold      :: MetalOp (Fun' (e -> e -> e)
+  MetalFold      :: MetalOp Fusible (Fun' (e -> e -> e)
                          -> Exp' e
                          -> In (sh, Int) e
                          -> Out sh e
                          -> ())
-  MetalFold1     :: MetalOp (Fun' (e -> e -> e)
+  MetalFold1     :: MetalOp Fusible (Fun' (e -> e -> e)
                          -> In (sh, Int) e
                          -> Out sh e
                          -> ())
 
-instance PrettyOp MetalOp where
-  prettyOp MetalMap         = "map"
-  prettyOp MetalBackpermute = "backpermute"
-  prettyOp MetalGenerate    = "generate"
-  prettyOp MetalPermute     = "permute"
-  prettyOp MetalPermute'    = "permuteUnique"
-  prettyOp (MetalScan dir) = case dir of
+instance PrettyOperation MetalOp where
+  prettyOperation MetalMap         = "map"
+  prettyOperation MetalBackpermute = "backpermute"
+  prettyOperation MetalGenerate    = "generate"
+  prettyOperation MetalPermute     = "permute"
+  prettyOperation MetalPermute'    = "permuteUnique"
+  prettyOperation (MetalScan dir) = case dir of
     LeftToRight -> "scanl"
     RightToLeft -> "scanr"
-  prettyOp (MetalScan1 dir) = case dir of
+  prettyOperation (MetalScan1 dir) = case dir of
     LeftToRight -> "scanl1"
     RightToLeft -> "scanr1"
-  prettyOp (MetalScan' dir) = case dir of
+  prettyOperation (MetalScan' dir) = case dir of
     LeftToRight -> "scanl'"
     RightToLeft -> "scanr'"
-  prettyOp MetalFold        = "fold"
-  prettyOp MetalFold1       = "fold1"
+  prettyOperation MetalFold        = "fold"
+  prettyOperation MetalFold1       = "fold1"
 
-instance NFData' MetalOp where
-  rnf' !_ = ()
+instance NFDataOp MetalOp where
+  rnfOp !_ = ()
 
 instance OperationBounds MetalOp where
   boundsOptimizeOp = \case
@@ -116,19 +117,19 @@ instance OperationBounds MetalOp where
     _ -> boundsOptimizeOpDefault
 
 instance LowerAcc MetalOp where
-  mkMap         a b c   = Exec MetalMap         (a :>: b :>: c :>:       ArgsNil)
-  mkBackpermute a b c   = Exec MetalBackpermute (a :>: b :>: c :>:       ArgsNil)
-  mkGenerate    a b     = Exec MetalGenerate    (a :>: b :>:             ArgsNil)
+  mkMap         a b c   = Exec (ExecOp FusibleR MetalMap)         (a :>: b :>: c :>:       ArgsNil)
+  mkBackpermute a b c   = Exec (ExecOp FusibleR MetalBackpermute) (a :>: b :>: c :>:       ArgsNil)
+  mkGenerate    a b     = Exec (ExecOp FusibleR MetalGenerate)    (a :>: b :>:             ArgsNil)
   mkScan dir f (Just seed) i@(ArgArray In (ArrayR _ _) _ _) o
-    = Exec (MetalScan dir) (f :>: seed :>: i :>: o :>: ArgsNil)
+    = Exec (ExecOp FusibleR $ MetalScan dir) (f :>: seed :>: i :>: o :>: ArgsNil)
   mkScan dir f Nothing i@(ArgArray In (ArrayR _ _) _ _) o
-    = Exec (MetalScan1 dir) (f :>: i :>: o :>: ArgsNil)
+    = Exec (ExecOp FusibleR $ MetalScan1 dir) (f :>: i :>: o :>: ArgsNil)
   mkScan' dir f seed i@(ArgArray In (ArrayR _ _) _ _) o1 o2
-    = Exec (MetalScan' dir) (f :>: seed :>: i :>: o1 :>: o2 :>: ArgsNil)
-  mkPermute (Just a) b c = Exec MetalPermute (a :>: b :>: c :>: ArgsNil)
-  mkPermute Nothing a b = Exec MetalPermute' (a :>: b :>: ArgsNil)
-  mkFold a (Just seed) b c = Exec MetalFold (a :>: seed :>: b :>: c :>: ArgsNil)
-  mkFold a Nothing b c = Exec MetalFold1 (a :>: b :>: c :>: ArgsNil)
+    = Exec (ExecOp FusibleR $ MetalScan' dir) (f :>: seed :>: i :>: o1 :>: o2 :>: ArgsNil)
+  mkPermute (Just a) b c = Exec (ExecOp FusibleR MetalPermute) (a :>: b :>: c :>: ArgsNil)
+  mkPermute Nothing a b = Exec (ExecOp FusibleR MetalPermute') (a :>: b :>: ArgsNil)
+  mkFold a (Just seed) b c = Exec (ExecOp FusibleR MetalFold) (a :>: seed :>: b :>: c :>: ArgsNil)
+  mkFold a Nothing b c = Exec (ExecOp FusibleR MetalFold1) (a :>: b :>: c :>: ArgsNil)
 
 instance SimplifyOperation MetalOp where
   detectCopy MetalMap         = detectMapCopies
@@ -245,11 +246,9 @@ instance SetOpIndices MetalOp where
 instance MakesILP MetalOp where
   type BackendArg MetalOp = Int -- direction: used to separate clusters later, preventing accidental horizontal fusion of backpermutes
   defaultBA = 0
-  data BackendClusterArg MetalOp a = BCAN
-  combineBackendClusterArg BCAN BCAN = BCAN
 
   mkGraph :: Node Comp
-          -> MetalOp args
+          -> MetalOp Fusible args
           -> LabelledArgs env args
           -> State (BackendGraphState MetalOp env) ()
   mkGraph c MetalBackpermute (_fun :>: L _ lIn :>: L _ lOut :>: ArgsNil) = do
@@ -364,12 +363,9 @@ instance MakesILP MetalOp where
   labelLabelledArg vars c (L x@(ArgArray Out _ _ _) y) = LOp x y (vars M.! WriteDir c (getLabelArrDep y))
   labelLabelledArg _ _ (L x y) = LOp x y 0
 
-  getClusterArg :: LabelledArgOp MetalOp env a -> BackendClusterArg MetalOp a
-  getClusterArg (LOp {}) = BCAN
   -- For each label: If the output is manifest, then its direction is negative (i.e. not in a backpermuted order)
+  finalize :: FusionGraph -> [Constraint]
   finalize g = map NegativeDirIfManifest (S.toList (g^.writeEdges))
-
-  encodeBackendClusterArg BCAN = intHost $(hashQ ("BCAN" :: String))
 
 inputConstraints :: Node Comp -> Nodes Comp -> [Constraint]
 inputConstraints c = map (`SameFoldSizeIfFused` c) . S.toList
@@ -377,13 +373,6 @@ inputConstraints c = map (`SameFoldSizeIfFused` c) . S.toList
 defaultBounds :: Nodes GVal -> Node Comp -> Nodes GVal -> Bounds
 defaultBounds bsIn c bsOut = foldMap (lower (-2) . (`ReadDir` c)) bsIn
                           <> foldMap (lower (-2) . WriteDir c) bsOut
-
-instance NFData' (BackendClusterArg MetalOp) where
-  rnf' !_ = ()
-
-instance ShrinkArg (BackendClusterArg MetalOp) where
-  shrinkArg _ BCAN = BCAN
-  deadArg BCAN = BCAN
 
 shrToTypeR :: ShapeR sh -> TypeR sh
 shrToTypeR ShapeRz = TupRunit

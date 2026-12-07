@@ -31,11 +31,11 @@ scanSimdgroup
        Direction
     -> ScanInclusiveness
     -> TypeR e
-    -> Maybe (Bool, IRExp Metal e)               -- ^ Seed value, and whether the seed is the identity value
-    -> IRFun2 Metal (e -> e -> e)                -- ^ combination function
-    -> Maybe (Operands Word32)                  -- ^ number of items that will be reduced by this simdgroup, when Nothing all lanes are active
-    -> Operands e                              -- ^ calling thread's input element
-    -> CodeGen Metal (Operands e, Operands e)    -- ^ the scanned values and the reduced value. The latter is the same on all lanes of the simdgroup.
+    -> Maybe (Bool, IRExp Metal e)            -- ^ Seed value, and whether the seed is the identity value
+    -> IRFun2 Metal (e -> e -> e)             -- ^ combination function
+    -> Maybe (Operands Word32)                -- ^ number of items that will be reduced by this simdgroup, when Nothing all lanes are active
+    -> Operands e                             -- ^ calling thread's input element
+    -> CodeGen Metal (Operands e, Operands e) -- ^ the scanned values and the reduced value. The latter is the same on all lanes of the simdgroup.
 -- In an inclusive scan without a seed the first value is undefined.
 scanSimdgroup dir ScanExclusive tp seed combine size' value = do
   lane <- threadIdxInSimdgroup >>= A.fromIntegral TypeWord32 numType
@@ -127,7 +127,6 @@ shuffleOp :: Direction -> ShuffleOp
 shuffleOp LeftToRight = Up
 shuffleOp RightToLeft = Down
 
--- TODO: validate whether this is correct
 firstLane :: Direction -> Maybe (Operands Word32) -> CodeGen Metal (Operands Word32)
 firstLane LeftToRight _ = return $ liftWord32 0
 firstLane RightToLeft Nothing = do

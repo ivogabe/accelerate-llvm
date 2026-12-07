@@ -37,7 +37,6 @@ instance CompileForeignExp Metal where
 instance S.Foreign ForeignExp where
   strForeign (ForeignExp s _) = s
 
-
 data ForeignExp f where
   ForeignExp :: String
              -> IRFun1 Metal (x -> y)

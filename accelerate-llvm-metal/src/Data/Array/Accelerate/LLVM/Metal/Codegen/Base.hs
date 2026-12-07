@@ -36,11 +36,9 @@ import Data.Array.Accelerate.LLVM.CodeGen.Sugar
 import Data.Array.Accelerate.Representation.Type
 import Data.Array.Accelerate.Analysis.Match
 import LLVM.AST.Type.Name
-import LLVM.AST.Type.GetElementPtr
 import Data.Array.Accelerate.Representation.Elt
 import qualified Data.Array.Accelerate.LLVM.CodeGen.Constant as A
 import Data.Bits
-import Data.Array.Accelerate.Error (internalError)
 
 -- -- The struct passed as argument to a call contains:
 -- --  * work_function: ptr

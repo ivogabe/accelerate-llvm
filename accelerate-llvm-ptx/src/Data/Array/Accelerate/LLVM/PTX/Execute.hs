@@ -1,3 +1,4 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 -- |
@@ -11,12 +12,14 @@
 --
 
 module Data.Array.Accelerate.LLVM.PTX.Execute (
-  {- instance Execute UniformSchedule PTXKernel -}
+  {- instance Execute UniformScheduleRC PTXKernel -}
 ) where
 
 import Data.Array.Accelerate.Analysis.Match
 import Data.Array.Accelerate.Array.Buffer
 import Data.Array.Accelerate.AST.Idx
+import Data.Array.Accelerate.AST.IdxSet                             ( IdxSet )
+import qualified Data.Array.Accelerate.AST.IdxSet                   as IdxSet
 import Data.Array.Accelerate.AST.Execute
 import Data.Array.Accelerate.AST.Kernel
 import Data.Array.Accelerate.AST.LeftHandSide
@@ -65,56 +68,75 @@ import Control.Concurrent.MVar
 import Data.Maybe                                                   ( fromMaybe )
 import qualified Data.Text                                          as Text
 
-instance Execute UniformScheduleFun PTXKernel where
-  data Linked UniformScheduleFun PTXKernel t = PTXLinked (UniformScheduleFun PTXKernel () t)
+instance Execute UniformScheduleFunRC PTXKernel where
+  data Linked UniformScheduleFunRC PTXKernel t = PTXLinked (UniformScheduleFunRC PTXKernel () t)
 
   linkAfunSchedule = PTXLinked
 
   executeAfunSchedule _ (PTXLinked f) = executeFun f
 
-executeFun :: UniformScheduleFun PTXKernel () f -> IOFun f
+executeFun :: UniformScheduleFunRC PTXKernel () f -> IOFun f
 executeFun (Sbody _) = return ()
 executeFun (Slam lhs1 (Slam lhs2 f)) = \a -> \b ->
   executeFun (Slam (LeftHandSidePair lhs1 lhs2) f) (a, b)
 executeFun (Slam lhs (Sbody body)) = \arguments -> evalPTX defaultTarget $ evalPar $ do
   arguments' <- baseToValues (lhsToTupR lhs) arguments
-  let env = push' Empty (lhs, arguments')
+  env <- executeBind Empty lhs arguments'
   execute env body
 
-executeUnaryFun :: Gamma env -> UniformScheduleFun PTXKernel env (s -> ()) -> Distribute Value s -> Par ()
-executeUnaryFun env (Slam lhs (Sbody body)) arguments =
-  let env' = push' env (lhs, arguments)
-  in execute env' body
+executeUnaryFun :: Gamma env -> UniformScheduleFunRC PTXKernel env (s -> ()) -> Distribute Value s -> Par ()
+executeUnaryFun env (Slam lhs (Sbody body)) arguments = do
+  env' <- executeBind env lhs arguments
+  execute env' body
 
-executeBinaryFun :: Gamma env -> UniformScheduleFun PTXKernel env (a -> b -> ()) -> Distribute Value a -> Distribute Value b -> Par ()
+executeBinaryFun :: Gamma env -> UniformScheduleFunRC PTXKernel env (a -> b -> ()) -> Distribute Value a -> Distribute Value b -> Par ()
 executeBinaryFun env (Slam lhs1 (Slam lhs2 f)) a b = executeUnaryFun env (Slam (LeftHandSidePair lhs1 lhs2) f) (a, b)
 
-executeTernaryFun :: Gamma env -> UniformScheduleFun PTXKernel env (a -> b -> c -> ()) -> Distribute Value a -> Distribute Value b -> Distribute Value c -> Par ()
+executeTernaryFun :: Gamma env -> UniformScheduleFunRC PTXKernel env (a -> b -> c -> ()) -> Distribute Value a -> Distribute Value b -> Distribute Value c -> Par ()
 executeTernaryFun env (Slam lhs1 (Slam lhs2 f)) a b = executeBinaryFun env (Slam (LeftHandSidePair lhs1 lhs2) f) (a, b)
 
-execute :: Gamma env -> UniformSchedule PTXKernel env -> Par ()
+execute :: Gamma env -> UniformScheduleRC PTXKernel env -> Par ()
 execute env = \case
   Return -> return ()
   Alet lhs bnd next -> do
     bnd' <- executeBinding env (lhsToTupR lhs) bnd
-    let env' = push' env (lhs, bnd')
+    env' <- executeBind env lhs bnd'
     execute env' next
   Effect effect next -> do
     executeEffect env effect
     execute env next
-  Acond cond true false next -> do
-    let cond' = case prj' (varIdx cond) env of
-          ValueScalar _ c -> c
-    if cond' == 1 then
-      execute env true
-    else
-      execute env false
-    execute env next
-  Awhile io step initial next -> executeAwhile env io step (prjVars initial env) next
-  AwhileSeq io step initial next -> executeAwhileSeq env io step (prjVars initial env) next
-  Spawn SplitDefault a b -> do
-    spawnPar (execute env a)
-    execute env b
+  Acond cond split true false next
+    | Released subTrue true' <- leadingRelease true
+    , Released subFalse false' <- leadingRelease false
+    -> do
+      let cond' = case prj' (varIdx cond) env of
+            ValueScalar _ c -> c
+      if cond' == 1 then do
+        (env', _) <- executeSplitRelease env split subTrue
+        execute env' true'
+      else do
+        (env', _) <- executeSplitRelease env split subFalse
+        execute env' false'
+      -- The reference counts of bindings in the environment were already
+      -- updated in the true and false branch. Here we do not need to update
+      -- these counts, but we do need to construct the new environment.
+      let envNext = subsetEnv (splitSubsetRight split) env
+      execute envNext next
+  Awhile split1 split2 io step initial next -> do
+    (envI, env') <- executeSplitEnv env split1
+    executeAwhileInitial envI split1 initial
+    executeAwhile env' split2 io step (prjVars initial envI) next
+  AwhileSeq split1 split2 io step initial next -> do
+    (envI, env') <- executeSplitEnv env split1
+    executeAwhileInitial envI split1 initial
+    executeAwhileSeq env' split2 io step (prjVars initial envI) next
+  Spawn split a b -> do
+    (env1, env2) <- executeSplitEnv env split
+    spawnPar (execute env1 a)
+    execute env2 b
+  Release sub next -> do
+    env' <- executeRelease env sub
+    execute env' next
 
 executeBinding :: Gamma env -> BasesR t -> Binding env t -> Par (Distribute Value t)
 executeBinding env baseTp = \case
@@ -122,12 +144,11 @@ executeBinding env baseTp = \case
     result <- evalExp expr $ evalArrayInstr env
     return $ scalarToValues (mapTupR expectScalarType baseTp) result
   NewSignal _ -> do
-    eventVar <- liftIO newEmptyMVar
-    let signal = PTXSignal eventVar
+    signal <- liftIO signalNew -- sets reference count to 2: one for Signal, one for SignalResolver
     return (ValueSignal signal, ValueSignalResolver signal)
   NewRef _ -> do
-    mvar <- liftIO newEmptyMVar
-    return (ValueRef mvar, ValueOutputRef mvar)
+    r <- liftIO refNew
+    return (ValueRef r, ValueOutputRef r)
   Alloc shr tp sh -> do
     let n = size' shr $ prjVars sh env
     ValueBuffer <$> mallocDevice tp n
@@ -141,8 +162,12 @@ executeBinding env baseTp = \case
     _ -> internalError "Buffer impossible"
   RefRead ref -> case prj' (varIdx ref) env of
     ValueScalar _ _ -> internalError "Ref impossible"
-    ValueRef mvar -> do
-      value <- liftIO $ readMVar mvar
+    ValueRef r -> do
+      value <- refRead False r
+      -- TODO: Optimize for common case where next instruction is Release that
+      -- drops 'ref'. We can then use `refRead True', and avoid a
+      -- retain & direct release on ref. These reference count updates
+      -- cancel each other out.
       case reprIsSingle @Value @_ @Value value of
         Refl -> return value
   where
@@ -150,10 +175,11 @@ executeBinding env baseTp = \case
     expectScalarType (BaseRground (GroundRscalar tp)) = tp
     expectScalarType _ = internalError "Expected scalar type"
 
-executeEffect :: Gamma env -> Effect PTXKernel env -> Par ()
+executeEffect :: forall env. Gamma env -> Effect PTXKernel env -> Par ()
 executeEffect env = \case
-  Exec _ kernelFun args
-    | Exists kernel <- kernelFunKernel kernelFun -> do
+  Exec _ kernelFun (args :: SArgs env fun) -> case kernelFunKernel kernelFun of
+    PTXKernelGpu kernel -> do
+      -- Execute a kernel on the GPU (not a foreign kernel)
       stream <- asks ptxStream
 
       -- Allocate kernel memory
@@ -202,25 +228,38 @@ executeEffect env = \case
         Just l -> cleanUpTouchLifetime l
         Nothing -> return ()
       liftPar (asks ptxLocks) >>= cleanUpTouchLifetime
+    PTXKernelForeign (PTXForeignKernel _ fun) -> do
+      -- Execute a foreign kernel.
+      -- These 'kernels' are represented as host-side functions, and these may
+      -- start any actual GPU kernels on the CUDA Stream passed to them.
+      stream <- asks ptxStream
+      let (args', lifetimes) = kernelForeignArgs @() env args ()
+      ForeignCleanup cleanUp <- liftIO $ fun stream args'
+      mapM_ (\(Exists l) -> cleanUpTouchLifetime l) lifetimes
+      mapM_ cleanUpIO cleanUp
   SignalAwait signals -> do
     stream <- asks ptxStream
     liftIO $ forM_ signals $ \signal -> case prj' signal env of
-      ValueSignal (PTXSignal eventVar) -> do
+      ValueSignal (PTXSignal _ eventVar) -> do
         event <- readMVar eventVar
         Event.after event stream
       ValueScalar _ _ -> internalError "Signal impossible"
   SignalResolve signals -> do
     stream <- asks ptxStream
     forM_ signals $ \signal -> case prj' signal env of
-      ValueSignalResolver (PTXSignal eventVar) -> do
+      ValueSignalResolver (PTXSignal _ eventVar) -> do
         event <- liftPar $ Event.waypoint stream
         liftIO $ putMVar eventVar event
       ValueScalar _ _ -> internalError "SignalResolver impossible"
   RefWrite refVar valueVar
-    | ValueOutputRef mvar <- prj' (varIdx refVar) env
+    | ValueOutputRef r <- prj' (varIdx refVar) env
     , value <- prj' (varIdx valueVar) env
     , Refl <- reprIsSingle @Value @_ @Value value -> do
-      liftIO $ putMVar mvar value
+      refWrite False r value
+      -- TODO: Optimize for common case where next instruction is Release that
+      -- drops 'valueVar'. We can then use `refWrite True', and avoid a
+      -- retain & direct release on valueVar. These reference count updates
+      -- cancel each other out.
     | otherwise -> internalError "Ref or scalar impossible"
   Aassert msg cond -> do
     result <- evalExp cond $ evalArrayInstr env
@@ -266,6 +305,21 @@ kernelArgs env (SArgBuffer _ (Var _ idx) :>: args) = case prj' idx env of
   where
     (lifetimes, intArgs, args') = kernelArgs env args
 
+-- @accum@ is ambiguous; explicit type applications are needed.
+kernelForeignArgs :: forall accum env f. Gamma env -> SArgs env f -> ForeignArgs accum -> (ForeignArgs (SFunToEnv' f accum), [Exists Lifetime])
+kernelForeignArgs _ ArgsNil accum = (accum, [])
+kernelForeignArgs env (SArgScalar (Var (tp :: ScalarType e) idx) :>: args) accum =
+  case prj' idx env of
+    ValueScalar _ value
+      | Refl <- foreignArgScalar tp -> kernelForeignArgs @(accum, e) env args (accum, value)
+    _ -> internalError "Scalar impossible"
+kernelForeignArgs env (SArgBuffer _ (Var (_ :: GroundR (Buffer e)) idx) :>: args) accum =
+  case prj' idx env of
+    ValueBuffer (PTXBuffer _ lifetime) ->
+      (Exists lifetime :) <$>
+        kernelForeignArgs @(accum, Buffer e) env args (accum, unsafeGetValue lifetime)
+    ValueScalar _ _ -> internalError "Scalar impossible"
+
 evalArrayInstr :: Gamma env -> EvalArrayInstr Par (ArrayInstr env)
 evalArrayInstr env = EvalArrayInstr $ \instr arg -> case instr of
   Index (Var gtp bufferIdx)
@@ -279,16 +333,29 @@ evalArrayInstr env = EvalArrayInstr $ \instr arg -> case instr of
 
 executeAwhile
   :: Gamma env
+  -> Split True env envS envN
   -> InputOutputR input output
-  -> UniformScheduleFun PTXKernel env (input -> Output PrimBool -> output -> ())
+  -> UniformScheduleFunRC PTXKernel envS (input -> Output PrimBool -> output -> ())
   -> Distribute Value input
-  -> UniformSchedule PTXKernel env
+  -> UniformScheduleRC PTXKernel envN
   -> Par ()
-executeAwhile env io step input next = do
+executeAwhile env split io step input next = do
+  -- Reference counting:
+  -- At the beginning of each iteration, we increment the reference counts of
+  -- all free variables of the step function. The step function then 'owns'
+  -- these references, and will decrement their reference counts or return
+  -- those values.
+  --
+  -- At the end of the loop, before we execute 'next',
+  -- we decrement the reference counts of all terms used by step that are not
+  -- used by 'next' (ie 'splitOnlyLeft split').
+  --
+  -- Here we increment the bindings used by the step function:
+  retain env (IdxSet.splitLeft split)
+
   -- Set up the output variables for this iteration (and the input for the next)
-  eventVar <- liftIO newEmptyMVar
-  let signal = PTXSignal eventVar
-  mvar <- liftIO newEmptyMVar
+  signal@(PTXSignal _ eventVar) <- liftIO signalNew
+  r <- liftIO refNew
   (output, nextInput) <- bindAwhileIO io
 
   -- Check condition when it is available
@@ -296,50 +363,124 @@ executeAwhile env io step input next = do
     stream <- asks ptxStream
     event <- liftIO $ readMVar eventVar
     liftIO $ Event.after event stream
-    condition <- liftIO $ readMVar mvar
+    liftIO $ signalReleaseBy 1 signal
+    condition <- refRead True r
     case condition of
       ValueScalar _ c
-        | c == 1 -> executeAwhile env io step nextInput next
-        | otherwise -> execute env next
+        | c == 1 -> executeAwhile env split io step nextInput next
+        | otherwise -> do
+          -- End of the while loop
+          -- Release bindings only used by step function
+          release env (IdxSet.splitOnlyLeft split)
+          let env' = subsetEnv (splitSubsetRight split) env
+          execute env' next
 
   -- Execute a step
-  executeTernaryFun env step input (ValueSignalResolver signal, ValueOutputRef mvar) output
+  let env' = subsetEnv (splitSubsetLeft split) env
+  executeTernaryFun env' step input (ValueSignalResolver signal, ValueOutputRef r) output
 
 executeAwhileSeq
   :: Gamma env
+  -> Split True env envS envN
   -> InputOutputR input output
-  -> UniformScheduleFun PTXKernel env (input -> OutputRef PrimBool -> output -> ())
+  -> UniformScheduleFunRC PTXKernel envS (input -> OutputRef PrimBool -> output -> ())
   -> Distribute Value input
-  -> UniformSchedule PTXKernel env
+  -> UniformScheduleRC PTXKernel envN
   -> Par ()
-executeAwhileSeq env io step input next = do
+executeAwhileSeq env split io step input next = do
+  -- Reference counting: same as in 'executeAwhile'
+  retain env (IdxSet.splitLeft split)
+
   -- Set up the output variables for this iteration (and the input for the next)
-  mvar <- liftIO newEmptyMVar
+  r <- liftIO refNew
   (output, nextInput) <- bindAwhileIO io
 
   -- Execute a step
-  executeTernaryFun env step input (ValueOutputRef mvar) output
+  let envS = subsetEnv (splitSubsetLeft split) env
+  executeTernaryFun envS step input (ValueOutputRef r) output
 
   -- Check condition
-  condition <- liftIO $ readMVar mvar
+  condition <- refRead True r
   case condition of
     ValueScalar _ c
-      | c == 1 -> executeAwhileSeq env io step nextInput next
-      | otherwise -> execute env next
+      | c == 1 -> executeAwhileSeq env split io step nextInput next
+      | otherwise -> do
+        release env (IdxSet.splitOnlyLeft split)
+        let envN = subsetEnv (splitSubsetRight split) env
+        execute envN next
 
 bindAwhileIO :: InputOutputR input output -> Par (Distribute Value output, Distribute Value input)
 bindAwhileIO InputOutputRsignal = do
-  eventVar <- liftIO newEmptyMVar
-  return (ValueSignalResolver $ PTXSignal eventVar, ValueSignal $ PTXSignal eventVar)
+  signal <- liftIO signalNew
+  return (ValueSignalResolver signal, ValueSignal signal)
 bindAwhileIO (InputOutputRref _) = do
-  mvar <- liftIO newEmptyMVar
-  return (ValueOutputRef mvar, ValueRef mvar)
+  r <- liftIO refNew
+  return (ValueOutputRef r, ValueRef r)
 bindAwhileIO (InputOutputRpair io1 io2) = do
   (output1, input1) <- bindAwhileIO io1
   (output2, input2) <- bindAwhileIO io2
   return ((output1, output2), (input1, input2))
 bindAwhileIO InputOutputRunit =
   return ((), ())
+
+executeRelease :: Gamma env -> Subset env env' -> Par (Gamma env')
+executeRelease env subset = do
+  release env $ IdxSet.subsetDropped subset
+  return $ subsetEnv subset env
+
+executeSplitEnv :: Gamma env -> Split True env env1 env2 -> Par (Gamma env1, Gamma env2)
+executeSplitEnv env split = do
+  retain env $ IdxSet.splitBoth split
+  return
+    ( subsetEnv (splitSubsetLeft split) env
+    , subsetEnv (splitSubsetRight split) env )
+
+executeSplitRelease :: Gamma env -> Split True env env1 env2 -> Subset env1 env1' -> Par (Gamma env1', Gamma env2)
+executeSplitRelease env split subLeft = do
+  let subLeft' = splitSubsetLeft split `composeSubsets` subLeft
+  retain env (IdxSet.splitRight split IdxSet.\\ IdxSet.subsetDropped subLeft')
+  return
+    ( subsetEnv (splitSubsetLeft split `composeSubsets` subLeft) env
+    , subsetEnv (splitSubsetRight split) env )
+
+release :: Gamma env -> IdxSet env -> Par ()
+release env set = IdxSet.envForEach env set $ releaseValueBy 1
+
+retain :: Gamma env -> IdxSet env -> Par ()
+retain env set = IdxSet.envForEach env set $ retainValueBy 1
+
+-- | Returns whether values of this type track a reference count
+needsRC :: BaseR t -> Bool
+needsRC = \case
+  BaseRground (GroundRscalar _) -> False
+  -- TODO: Make more accurate, more types do not need RC
+  _ -> True
+
+executeAwhileInitial :: Gamma envI -> Split True env envI env' -> BaseVars envI t -> Par ()
+executeAwhileInitial env split initial =
+  forM_ (awhileInitialRCRetains needsRC split initial)
+    $ \(Exists var, count) -> retainValueBy count $ prj' (varIdx var) env
+
+-- | Binds new values in an environment, based on a LeftHandSide.
+-- If values are ignored (ie bound to LeftHandSideWildcard), their reference
+-- count is decremented (released).
+executeBind :: Gamma env -> BLeftHandSide t env env' -> Distribute Value t -> Par (Gamma env')
+executeBind env lhs values = do
+  go lhs values
+  return $ push' env (lhs, values)
+  where
+    -- Releases (decrements the reference count) of bindings that are not used
+    go :: BLeftHandSide s e1 e2 -> Distribute Value s -> Par ()
+    go (LeftHandSideSingle _) _ = return ()
+    go (LeftHandSidePair l1 l2) (v1, v2) = go l1 v1 >> go l2 v2
+    go (LeftHandSideWildcard t) v = releaseValues t v
+
+    releaseValues :: forall s. BasesR s -> Distribute Value s -> Par ()
+    releaseValues TupRunit _ = return ()
+    releaseValues (TupRpair t1 t2) (v1, v2) = releaseValues t1 v1 >> releaseValues t2 v2
+    releaseValues (TupRsingle t) v
+      | Refl <- reprIsSingle @BaseR @s @Value t
+      = releaseValueBy 1 v
 
 {- -- Skeleton implementation
 -- -----------------------

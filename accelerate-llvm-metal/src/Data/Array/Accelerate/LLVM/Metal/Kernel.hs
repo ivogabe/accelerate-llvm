@@ -4,6 +4,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE DataKinds #-}
 
 module Data.Array.Accelerate.LLVM.Metal.Kernel
   ( MetalKernel(..)
@@ -17,10 +18,10 @@ import Control.DeepSeq
 import System.IO.Unsafe (unsafePerformIO)
 import Data.String (fromString)
 
-import Data.Array.Accelerate.Analysis.Hash.Operation (hashOperation)
+import Data.Array.Accelerate.Analysis.Hash.Operation
 import Data.Array.Accelerate.AST.Idx (Idx)
-import Data.Array.Accelerate.AST.Kernel (IsKernel(..), KernelArgR(..), OpenKernelFun(..))
-import Data.Array.Accelerate.Backend (NFData'(..))
+import Data.Array.Accelerate.AST.Operation
+import Data.Array.Accelerate.AST.Kernel (IsKernel(..), KernelArgR(..), OpenKernelFun(..), CompiledKernel (..))
 import Data.Array.Accelerate.Error (internalError)
 import Data.Array.Accelerate.Type
 import Data.Array.Accelerate.LLVM.CodeGen.Environment (sizeOfEnv)
@@ -33,7 +34,6 @@ import Data.Array.Accelerate.LLVM.Metal.Operation (MetalOp (..))
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (alignment, sizeOf)
 import Data.Array.Accelerate.AST.Schedule (generateKernelNameAndDescription)
-import Data.Array.Accelerate.AST.Exp
 import Data.Array.Accelerate.LLVM.Metal.Link
 import Data.Array.Accelerate.Pretty.Schedule
 import Data.ByteString.Short (ShortByteString)
@@ -42,6 +42,7 @@ import Data.Array.Accelerate.LLVM.Metal.Target
 import LLVM.AST.Type.Module
 import Data.Array.Accelerate.LLVM.State
 import Crypto.Hash.XKCP
+import Data.Array.Accelerate.AST.Partitioned
 
 data MetalKernel env = MetalKernel
   { kernelInit       :: !(Maybe (MetalKernelPhase env))
@@ -106,7 +107,11 @@ instance IsKernel MetalKernel where
     , kernelArgsAlignment = kernelArgumentsAlignment func
     }
 
-  compileKernel parameterTypes cluster args = unsafePerformIO $ evalMetal defaultTarget $ do
+  compileKernel (ExecClustered cluster) = CompactedKernel $ \parameterTypes args -> 
+    unsafePerformIO $ evalMetal defaultTarget $ do
+      let fullName = name ++ "-" ++ show uid
+          uid = hashCluster cluster args
+          (name, detail, brief) = generateKernelNameAndDescription operationName cluster
 
       metalCode <- codegen fullName parameterTypes cluster args
 
@@ -123,10 +128,6 @@ instance IsKernel MetalKernel where
         , kernelDescBrief  = brief
         , kernelSkipEmpty  = metalCodeSkipEmpty metalCode
         }
-      where
-        fullName = name ++ "-" ++ show uid
-        uid = hashOperation cluster args
-        (name, detail, brief) = generateKernelNameAndDescription operationName cluster
 
   encodeKernel = Left . kernelUID
 
@@ -144,7 +145,7 @@ instance PrettyKernel MetalKernel where
     PrettyKernelBody False $ \_ _kernel ->
       fromString "still in the works"
 
-operationName :: MetalOp t -> (Int, String, String)
+operationName :: MetalOp Fusible t -> (Int, String, String)
 operationName = \case
   MetalMap               -> (2, "map", "maps")
   MetalBackpermute       -> (1, "backpermute", "backpermutes")

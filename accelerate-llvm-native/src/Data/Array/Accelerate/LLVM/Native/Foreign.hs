@@ -1,4 +1,3 @@
-{-# LANGUAGE CPP #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 -- |
 -- Module      : Data.Array.Accelerate.LLVM.Native.Foreign
@@ -19,7 +18,7 @@ module Data.Array.Accelerate.LLVM.Native.Foreign (
   -- useful re-exports
   LLVM,
   Native(..),
-  liftIO,
+  module Data.Array.Accelerate.LLVM.Foreign
 
 ) where
 
@@ -30,51 +29,28 @@ import Data.Array.Accelerate.LLVM.CodeGen.Sugar
 
 import Data.Array.Accelerate.LLVM.Foreign
 import Data.Array.Accelerate.LLVM.Native.Target
+import Data.Array.Accelerate.LLVM.Native.Operation
 
-import Control.Monad.State
 import Data.Typeable
 
 
 instance CompileForeignExp Native where
-  {- foreignAcc (ff :: asm (a -> b))
-    | Just Refl        <- eqT @asm @ForeignAcc
-    , ForeignAcc _ asm <- ff = Just asm
-    | otherwise              = Nothing -}
-
   foreignExp (ff :: asm (x -> y))
     | Just Refl        <- eqT @asm @ForeignExp
     , ForeignExp _ asm <- ff = Just asm
     | otherwise              = Nothing
 
-instance S.Foreign ForeignAcc where
-  strForeign (ForeignAcc s _) = s
-
 instance S.Foreign ForeignExp where
   strForeign (ForeignExp s _) = s
 
 
--- Foreign functions in the Native backend.
---
--- This is just some arbitrary monadic computation.
---
-data ForeignAcc f where
-  ForeignAcc :: String
-             -- TODO: Fix this type
-             -> (a -> b) -- -> (a -> Par Native (Future b))
-             -> ForeignAcc (a -> b)
-
 -- Foreign expressions in the Native backend.
 --
 -- I'm not sure how useful this is; perhaps we want a way to splice in an
--- arbitrary llvm-hs term, which would give us access to instructions not
+-- arbitrary llvm-pretty term, which would give us access to instructions not
 -- currently encoded in Accelerate (i.e. SIMD operations, struct types, etc.)
 --
 data ForeignExp f where
   ForeignExp :: String
              -> IRFun1 Native (x -> y)
              -> ForeignExp (x -> y)
-
-#if __GLASGOW_HASKELL__ < 912
-deriving instance Typeable ForeignAcc
-deriving instance Typeable ForeignExp
-#endif
