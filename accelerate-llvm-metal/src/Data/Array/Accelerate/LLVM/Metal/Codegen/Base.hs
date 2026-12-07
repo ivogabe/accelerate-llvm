@@ -266,31 +266,6 @@ staticSharedMemTupleSingle tp = case tp of
     | t' <- bufferEltR t
     , Refl <- reprIsSingle @PrimType @(BufferEltR e) @Ptr t' ->
       TupRsingle <$> staticSharedMemSingle t
---
--- -- External declaration in shared memory address space. This must be declared in
--- -- order to access memory allocated dynamically by the CUDA driver. This results
--- -- in the following global declaration:
--- --
--- -- > @__shared__ = external addrspace(3) global [0 x i8]
--- --
-initialiseDynamicSharedMemory :: CodeGen Metal (Operand (Ptr Int8))
-initialiseDynamicSharedMemory = do
-  declareGlobalVar $ LP.Global
-    { LP.globalSym = LP.Symbol "__shared__"
-    , LP.globalAttrs = LP.GlobalAttrs
-        { LP.gaLinkage = Just LP.External
-        , LP.gaVisibility = Nothing
-        , LP.gaAddrSpace = sharedMemAddrSpace
-        , LP.gaConstant = False }
-    , LP.globalType = LP.Array 0 (LP.PrimType (LP.Integer 8))
-    , LP.globalValue = Nothing
-    , LP.globalAlign = Nothing
-    , LP.globalMetadata = mempty
-    }
-  return $ ConstantOperand
-    $ ConstantGetElementPtr (GEP (GlobalReference (PrimType (PtrPrimType (ArrayPrimType 0 $ ScalarPrimType scalarType) sharedMemAddrSpace)) "__shared__")
-                                 (ScalarConstant (scalarType @Int32) 0)
-                                 (GEPArray (ScalarConstant (scalarType @Int32) 0) GEPEmpty))
 
 sharedMemorySizeAdd
   :: TypeR e
@@ -310,30 +285,6 @@ sharedMemorySizeAdd tp n i = case tp of
       aligned = alignToInt (scalarTypeAlignment t) i
     in
       aligned + bytes * n
-
--- Declare a new dynamically allocated array in the __shared__ memory space
--- with enough space to contain the given number of elements.
---
--- dynamicSharedMem
---     :: forall e.
---        IRBufferScope
---     -> ScalarType e
---     -> Operands Int32 -- number of array elements
---     -> Operands Int32 -- #bytes of shared memory that have already been allocated
---     -> CodeGen Metal (Operands Int32, IRBuffer e)
--- dynamicSharedMem scope tp n offset = do
---   smem <- initialiseDynamicSharedMemory
---   let tpSize = P.fromIntegral $ scalarTypeSize tp
---   -- Align 'offset' to compute start offset & pointer
---   OP_Int32 start <- alignTo tpSize offset
---   startPtr <- instr' $ GetElementPtr (GEP1 smem start)
---   startPtr' <- instr' $ PtrCast (PtrPrimType (bufferEltR tp) sharedMemAddrSpace) startPtr
---   -- Compute allocated size and end of this allocation
---   size' <- A.mul numType n $ OP_Int32 $ A.integral TypeInt32 tpSize
---   end <- A.add numType (OP_Int32 start) size'
---   -- Construct the buffer
---   let buffer = IRBuffer startPtr' sharedMemAddrSpace sharedMemVolatility scope Nothing
---   return (end, buffer) 
 
 -- Align 'ptr' to the given alignment.
 -- Assumes 'align' is a power of 2.

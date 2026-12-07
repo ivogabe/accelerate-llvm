@@ -1,11 +1,10 @@
 module Data.Array.Accelerate.LLVM.Metal.Link
   ( KernelObject
   , loadKernel
-  , withLoadedKernel
   , link
   ) where
 
-import Control.Exception (bracket, mask_, onException)
+import Control.Exception (mask_, onException)
 import Foreign.C.String (withCString, peekCString)
 import Foreign.ForeignPtr (newForeignPtr)
 import Foreign.Marshal.Alloc (allocaBytes)
@@ -38,16 +37,6 @@ loadKernel context path name = mask_ $
             else do
               handle <- newForeignPtr pipelineFinalizer ptr `onException` pipelineDestroy ptr
               pure (KernelObject name context handle)
-
--- The kernel must not escape this callback.
-withLoadedKernel
-  :: Context
-  -> FilePath
-  -> String
-  -> (KernelObject -> IO a)
-  -> IO a
-withLoadedKernel context path name =
-  bracket (loadKernel context path name) releaseKernelObject
 
 link :: ObjectR f -> LLVM Metal KernelObject
 link object = do

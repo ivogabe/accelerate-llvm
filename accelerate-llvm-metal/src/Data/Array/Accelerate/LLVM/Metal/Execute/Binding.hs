@@ -2,6 +2,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE OverloadedStrings #-}
 
 module Data.Array.Accelerate.LLVM.Metal.Execute.Binding
   ( executeBinding
@@ -27,7 +28,6 @@ import Data.Array.Accelerate.LLVM.State (LLVM)
 import Data.Array.Accelerate.LLVM.Metal.Array.Prim (mallocBuffer, copyToDevice, readFromDevice)
 import Data.Array.Accelerate.LLVM.Metal.Execute.Environment
 import Data.Array.Accelerate.LLVM.Metal.Target (Metal, metalContext)
-import Formatting (string)
 import Data.Array.Accelerate.Error (internalError)
 import Data.Array.Accelerate.Array.Buffer (Buffer(..))
 import Control.Exception (onException)
@@ -44,7 +44,7 @@ executeBinding env baseTp = \case
         bytes = count * toInteger (scalarTypeSize tp)
 
     if bytes > toInteger (maxBound :: Int)
-      then unsupported "allocation size exceeds host Int"
+      then internalError "allocation size exceeds host Int"
       else do
         context <- asks metalContext
         buffer <- liftIO $ mallocBuffer context (fromInteger bytes)
@@ -63,7 +63,7 @@ executeBinding env baseTp = \case
         value <- liftIO $ readMVar ref
         case reprIsSingle @Value @_ @Value value of
           Refl -> pure value
-      _ -> unsupported "expected a reference"
+      _ -> internalError "expected a reference"
 
   Use tp n (Buffer hostPointer) -> do
     let bytesInteger = toInteger n * toInteger (scalarTypeSize tp)
@@ -72,8 +72,7 @@ executeBinding env baseTp = \case
     deviceBuffer <- liftIO $ do
       buffer <- mallocBuffer context bytes
       withForeignPtr hostPointer $ \source ->
-        copyToDevice buffer bytes source
-        `onException` releaseBuffer buffer
+        copyToDevice buffer bytes source `onException` releaseBuffer buffer
       pure buffer
     pure (ValueBuffer tp deviceBuffer)
   Unit var -> case prj' (varIdx var) env of
@@ -86,11 +85,11 @@ executeBinding env baseTp = \case
             copyToDevice buffer (scalarTypeSize tp) source `onException` releaseBuffer buffer
             pure buffer
         pure (ValueBuffer tp deviceBuffer)
-    _ -> unsupported "Buffer impossible"
+    _ -> internalError "Buffer impossible"
 
 expectScalarType :: BaseR t -> ScalarType t
 expectScalarType (BaseRground (GroundRscalar tp)) = tp
-expectScalarType _ = error "accelerate-llvm-metal: Compute expected sclar types"
+expectScalarType _ = internalError "Expected scalar types"
 
 shapeElements :: ShapeR sh -> Distribute Value sh -> Integer
 shapeElements ShapeRz _ = 1
@@ -104,12 +103,7 @@ evalArrayInstr env = EvalArrayInstr $ \instr arg -> case instr of
       | GroundRbuffer tp   <- gtp
       , ValueBuffer _ buffer <- prj' bufferIdx env ->
           liftIO $ readFromDevice tp buffer arg
-      | otherwise -> unsupported "Buffer impossible"
+      | otherwise -> internalError "Buffer impossible"
     Parameter (Var _ idx) -> case prj' idx env of
         ValueScalar _ value -> pure value
-        _ -> unsupported "Scalar impossible"
-
-unsupported :: String -> LLVM Metal a
-unsupported message =
-  internalError string $ "accelerate-llvm-metal: " ++ message
-
+        _ -> internalError "Scalar impossible"

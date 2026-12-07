@@ -312,11 +312,6 @@ descFuncAttributes env envTp = do
 
     -- For the explanation of these Kernel Function Input Attributes see
     -- Section 5.2.3.6. of the MSL Language Specs
-    -- TODO: It could be possible that adding these attributes for each kernel introduces an overhead
-    -- TODO: Change names to be more readable
-    -- I do not think this is likely, but may be worth checking.
-    -- This can be mitigated by checking if a kernel is instantiated which needs any of these attributes
-
     thread_position_in_grid <- addMetadata $ const
       [ Just $ MetadataConstantOperand $ ScalarConstant scalarTypeInt32 3
       , Just $ MetadataStringOperand "air.thread_position_in_grid"
@@ -798,7 +793,7 @@ parCodeGenChainedScan descending foldOrScan inclusiveness tp fun seed identity i
   (\_ (_, smemWarp, _, _) _ envs -> do
     case identity of
       Nothing -> return ()
-      Just identity' -> perThreadBlock $ do
+      Just identity' -> perSimdgroup $ do
         value <- llvmOfExp (compileArrayInstrEnvs envs) identity'
         tupleStore tp smemWarp value
   )

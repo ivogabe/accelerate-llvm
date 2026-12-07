@@ -48,13 +48,11 @@ import Data.Array.Accelerate.LLVM.Metal.Target (Metal(metalContext))
 import Data.Array.Accelerate.Representation.Type (Distribute)
 
 instance Execute UniformScheduleFun MetalKernel where
-  data Linked UniformScheduleFun MetalKernel t =
-    MetalLinked (UniformScheduleFun MetalKernel () t)
+  data Linked UniformScheduleFun MetalKernel t = MetalLinked (UniformScheduleFun MetalKernel () t)
 
   linkAfunSchedule = MetalLinked
 
-  executeAfunSchedule _ (MetalLinked function) =
-    executeFun function
+  executeAfunSchedule _ (MetalLinked f) = executeFun f
 
 executeFun :: UniformScheduleFun MetalKernel () f -> IOFun f
 executeFun (Sbody body) = evalMetal defaultTarget $ evalPar $ execute Empty body
@@ -107,29 +105,27 @@ executeEffect env = \case
       _ -> internalError "expected output reference"
 
   Exec metadata function arguments -> do
-    marshalled <- liftIO $ marshalKernel env function arguments
+    MarshalledKernel kernel kernelEnv <- liftIO $ marshalKernel env function arguments
 
-    case marshalled of
-      MarshalledKernel kernel kernelEnv -> do
-        dims <- mapM (readDimension kernelEnv) (kernelElements kernel)
-        let count = product dims
-            limit = min (toInteger (maxBound :: Int)) (toInteger (maxBound :: Word32))
+    dims <- mapM (readDimension kernelEnv) (kernelElements kernel)
+    let count = product dims
+        limit = min (toInteger (maxBound :: Int)) (toInteger (maxBound :: Word32))
 
-        when (count > limit) $ internalError "Generate element count exceeds launch limits"
+    when (count > limit) $ internalError "Generate element count exceeds launch limits"
 
-        when (count > 0 || not (kernelSkipEmpty kernel)) $ liftIO $
-          let mainObject = kernelPhaseLinked (kernelMain kernel)
-              context = kernelObjContext mainObject in
-          Buffer.withNewBuffer context (16 * 1024) $ \locks ->
-            Buffer.withBufferContents locks $ \contents ->
-              -- Only add kernel memory if the size of the memory is > 0
-              withKernelMemory context (kernelMemorySize kernel) $ \memory -> do
-                fillBytes contents 0 (bufferBytes locks) -- initialise all bytes in lock array to 0
-                withKernelArguments context metadata env function arguments $ \packed resources -> do
-                    forM_ (kernelInit kernel) $ \phase ->
-                      launch (kernelPhaseLinked phase) packed locks memory resources 1 1
+    when (count > 0 || not (kernelSkipEmpty kernel)) $ liftIO $
+      let mainObject = kernelPhaseLinked (kernelMain kernel)
+          context    = kernelObjContext mainObject in
+      Buffer.withNewBuffer context (16 * 1024) $ \locks -> -- TODO: use lockArraySize here instead of hardcoded value
+        Buffer.withBufferContents locks $ \contents ->
+          -- Only adds kernel memory if the size of the memory is > 0
+          withKernelMemory context (kernelMemorySize kernel) $ \memory -> do
+            fillBytes contents 0 (bufferBytes locks) -- initialise all bytes in lock array to 0
+            withKernelArguments context metadata env function arguments $ \packed resources -> do
+                forM_ (kernelInit kernel) $ \phase ->
+                  launch (kernelPhaseLinked phase) packed locks memory resources 1 1
 
-                    launch mainObject packed locks memory resources (fromInteger (max 1 count)) 0
+                launch mainObject packed locks memory resources (fromInteger (max 1 count)) 0
 
   _ -> internalError "assertion/trace execution is not implemented"
 

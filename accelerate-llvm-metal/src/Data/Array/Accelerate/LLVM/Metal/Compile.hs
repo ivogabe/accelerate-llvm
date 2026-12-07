@@ -1,4 +1,3 @@
-{-# LANGUAGE BangPatterns #-}
 module Data.Array.Accelerate.LLVM.Metal.Compile
   ( compile
   , ObjectR(..)
@@ -51,7 +50,7 @@ compile uid name module' = do
       execXcrun [ "-sdk", "macosx", "metallib", airFile, "-o", libFile]
       renameFile libFile libraryPath
 
-  pure ObjectR 
+  pure ObjectR
    { objId = uid
    , objSym = name
    , objPath = libraryPath
@@ -63,7 +62,7 @@ execXcrun :: [String]  -> IO ()
 execXcrun args = do
   (status, output, errors) <- readProcessWithExitCode "xcrun" args ""
   unless (status == ExitSuccess) $
-    internalError string $ 
+    internalError string $
       "accelerate-llvm-metal: compilation failed"
       ++ "\nran xcrun " ++ unwords args
       ++ "\n" ++ output

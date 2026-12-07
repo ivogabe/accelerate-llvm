@@ -55,6 +55,7 @@ baseToValues _ (TupRpair (TupRsingle BaseRsignal) (TupRsingle (BaseRref (GroundR
   value <- readIORef input
   ref <- newMVar (ValueScalar tp value)
   pure (ValueSignal ready, ValueRef ref)
+-- buffer input argument
 baseToValues context (TupRpair (TupRsingle BaseRsignal) (TupRsingle (BaseRref (GroundRbuffer tp)))) (Signal ready, Ref input) = do
   readMVar ready
   Buffer hostPointer <- readIORef input
@@ -74,7 +75,7 @@ baseToValues _ (TupRpair (TupRsingle BaseRsignalResolver) (TupRsingle (BaseRrefW
     (ValueSignalResolver ready
     , ValueOutputRef $ \case
         ValueScalar _ x -> writeIORef output x
-        _ -> fail "accelerate-llvm-metal: expected scalar output"
+        _ -> internalError "Scalar impossible"
     )
 -- buffer output. allocate a proper Accelerate host buffer and copy into it
 baseToValues _ (TupRpair (TupRsingle BaseRsignalResolver) (TupRsingle (BaseRrefWrite (GroundRbuffer tp)))) (SignalResolver ready, OutputRef output) =
@@ -86,21 +87,21 @@ baseToValues _ (TupRpair (TupRsingle BaseRsignalResolver) (TupRsingle (BaseRrefW
               elementBytes = scalarTypeSize tp
               count = bytes `div` elementBytes
           if bytes `mod` elementBytes /= 0
-            then fail "accelerate-llvm-metal: invalid output buffer size"
+            then internalError "Invalid output buffer size"
             else do
               mutable <- newBuffer tp count
               let host@(Buffer pointer) = unsafeFreezeBuffer mutable
               withForeignPtr pointer $ \destination ->
                 Buffer.copyToHost deviceBuffer bytes destination
               writeIORef output host
-        _ -> fail "accelerate-llvm-metal: expected buffer output"
+        _ -> internalError "Buffer impossible"
     )
 -- match the signal/reference pairs above before this general tuple case
 baseToValues ctx (TupRpair a b) (x, y) = do
   x' <- baseToValues ctx a x
   y' <- baseToValues ctx b y
   pure (x', y')
-baseToValues _ _ _ = fail "Unexpected types in the input or output of an Acc function"
+baseToValues _ _ _ = internalError "Unexpected types in the input or output of an Acc function"
 
 data MarshalledKernel where
   MarshalledKernel ::  MetalKernel env -> Gamma env -> MarshalledKernel
@@ -114,12 +115,12 @@ marshalKernel outer = go Empty
       case prj' idx outer of
         ValueScalar _ value ->
           go (Push inner (ValueScalar tp value)) rest args
-        _ -> fail "accelerate-llvm-metal: expected scalar kernel argument"
+        _ -> internalError "Expected scalar kernel argument"
     go inner (KernelFunLam (KernelArgRbuffer _ tp) rest) (SArgBuffer _ (Var _ idx) :>: args) =
       case prj' idx outer of
         ValueBuffer _ buffer ->
           go (Push inner (ValueBuffer tp buffer)) rest args
-        _ -> fail "accelerate-llvm-metal: expected buffer kernel argument"
+        _ -> internalError "Expected buffer kernel argument"
 
 -- Allocates an argument buffer and fills it with the values for a kernel invocation.
 withKernelArguments
@@ -133,7 +134,7 @@ withKernelArguments
 withKernelArguments context metadata outer function actuals action =
   -- allocates the argument buffer
   -- Metal requires a nonzero allocation, even for an empty argument list
-  Buffer.withNewBuffer context (max 1 bytes) $ \arguments -> Buffer.withBufferContents arguments $ \contents -> do
+    Buffer.withNewBuffer context (max 1 bytes) $ \arguments -> Buffer.withBufferContents arguments $ \contents -> do
       go 0 [] function actuals arguments contents
     where
       go :: forall inner remaining.                    -- these changes between recursive call, so they need to be polymorphic
@@ -181,8 +182,8 @@ withKernelArguments context metadata outer function actuals action =
       -- Example, if cursor is 4 and the next field requires eight-byte alignment:
       -- cursor = 4
       -- offset = 8
-      -- width = 8
-      -- next = 16
+      -- width  = 8
+      -- next   = 16
       -- Then Bytes 4-7 become padding.
       place :: forall t r. Int -> KernelArgR t r -> IO (Int, Int)
       place cursor argument = do

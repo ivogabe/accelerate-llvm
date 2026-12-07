@@ -90,8 +90,7 @@ kernelArgLayout (KernelArgRbuffer _ _)
 kernelArgLayout (KernelArgRscalar (SingleScalarType tp))
   | SingleDict <- singleDict tp = (alignment (undefined :: r), sizeOf (undefined :: r))
 kernelArgLayout (KernelArgRscalar tp)
-  | ScalarDict <- scalarDict tp =
-    (alignment (undefined :: r), sizeOf (undefined :: r)) 
+  | ScalarDict <- scalarDict tp = (alignment (undefined :: r), sizeOf (undefined :: r)) 
 
 kernelArgumentsAlignment :: OpenKernelFun MetalKernel env f -> Int
 kernelArgumentsAlignment (KernelFunBody _) = 1

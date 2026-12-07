@@ -26,19 +26,14 @@ import Data.Array.Accelerate.Backend
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.Graph
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.Labels
 
-import Data.Array.Accelerate.AST.Environment (weakenId )
 import Data.Array.Accelerate.Representation.Array (ArrayR(..))
-import Data.Array.Accelerate.Trafo.Var (DeclareVars(..), declareVars)
-import Data.Array.Accelerate.Representation.Ground (buffersR)
-import Data.Array.Accelerate.AST.LeftHandSide
 import Data.Array.Accelerate.Trafo.Operation.Bounds
-import Data.Array.Accelerate.Trafo.Operation.Substitution (aletUnique, alet, weaken)
-import Data.Array.Accelerate.Representation.Shape (ShapeR (..), shapeType, rank)
+import Data.Array.Accelerate.Representation.Shape (ShapeR (..), rank)
 import Data.Array.Accelerate.Representation.Type (TypeR, TupR (..))
 import Data.Array.Accelerate.Type
 import Data.Array.Accelerate.Analysis.Match
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.ConstraintLanguage (Constraint(..))
-import Data.Array.Accelerate.Trafo.Partitioning.ILP.LinearConstraint (Bounds, Number(..), Constants(..), Var(..), equal, lower, (.==.))
+import Data.Array.Accelerate.Trafo.Partitioning.ILP.LinearConstraint (Bounds, Number(..), Constants(..), Var(..), equal, lower)
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.Solver (Solution)
 import Lens.Micro
 import Lens.Micro.Mtl
@@ -124,32 +119,14 @@ instance LowerAcc MetalOp where
   mkMap         a b c   = Exec MetalMap         (a :>: b :>: c :>:       ArgsNil)
   mkBackpermute a b c   = Exec MetalBackpermute (a :>: b :>: c :>:       ArgsNil)
   mkGenerate    a b     = Exec MetalGenerate    (a :>: b :>:             ArgsNil)
-  mkScan dir f (Just seed) i@(ArgArray In (ArrayR shr ty) sh buf) o
+  mkScan dir f (Just seed) i@(ArgArray In (ArrayR _ _) _ _) o
     = Exec (MetalScan dir) (f :>: seed :>: i :>: o :>: ArgsNil)
-  mkScan dir f Nothing i@(ArgArray In (ArrayR shr ty) sh buf) o
+  mkScan dir f Nothing i@(ArgArray In (ArrayR _ _) _ _) o
     = Exec (MetalScan1 dir) (f :>: i :>: o :>: ArgsNil)
-  mkScan' dir f seed i@(ArgArray In (ArrayR shr ty) sh buf) o1 o2
+  mkScan' dir f seed i@(ArgArray In (ArrayR _ _) _ _) o1 o2
     = Exec (MetalScan' dir) (f :>: seed :>: i :>: o1 :>: o2 :>: ArgsNil)
   mkPermute (Just a) b c = Exec MetalPermute (a :>: b :>: c :>: ArgsNil)
-  mkPermute Nothing a b = Exec MetalPermute' (a :>: b :>: ArgsNil) 
-  -- Below is copied over from the PTX backend, I do not think it is needed anymore
-  -- This is because let the runtime allocate the locks array buffer
-  -- mkPermute     (Just a) b@(ArgArray _ (ArrayR shr _) sh _) c
-  --   | DeclareVars lhs w lock <- declareVars $ buffersR $ TupRsingle scalarTypeWord32
-  --   = aletUnique lhs 
-  --       (Alloc shr scalarTypeWord32 $ groundToExpVar (shapeType shr) sh)
-  --       $ alet LeftHandSideUnit
-  --         (Exec MetalGenerate ( -- TODO: The old pipeline used a 'memset 0' instead, which sounds faster...
-  --               ArgFun (Lam (LeftHandSideWildcard (shapeType shr)) $ Body $ Const scalarTypeWord32 0)
-  --           :>: ArgArray Out (ArrayR shr (TupRsingle scalarTypeWord32)) (weakenVars w sh) (lock weakenId) 
-  --           :>: ArgsNil))
-  --         (Exec MetalPermute (
-  --               weaken w a 
-  --           :>: weaken w b 
-  --           -- :>: ArgArray Mut (ArrayR shr (TupRsingle scalarTypeWord32)) (weakenVars w sh) (lock weakenId) 
-  --           :>: weaken w c 
-  --           :>: ArgsNil))
-  -- mkPermute Nothing a b = Exec MetalPermute' (a :>: b :>: ArgsNil)
+  mkPermute Nothing a b = Exec MetalPermute' (a :>: b :>: ArgsNil)
   mkFold a (Just seed) b c = Exec MetalFold (a :>: seed :>: b :>: c :>: ArgsNil)
   mkFold a Nothing b c = Exec MetalFold1 (a :>: b :>: c :>: ArgsNil)
 
@@ -309,11 +286,6 @@ instance MakesILP MetalOp where
   mkGraph c MetalPermute (_fun :>: L _ lTargets :>: L _ lLocks :>: ArgsNil) = do
     let bsTargets = getLabelArrDeps lTargets
     let bsLocks   = getLabelArrDeps lLocks
-    -- let bsIn      = getLabelArrDeps lIn
-    wsTargets <- use $ allWriters bsTargets
-    wsLocks   <- use $ allWriters bsLocks
-    -- wsIn      <- use $ allWriters bsIn
-    -- fusionILP %= (wsTargets <> wsLocks <> wsIn) `allBefore` c
     fusionILP.constraints %= (
       <> [SameFoldSize c])
     fusionILP.bounds %= (<> foldMap (equal (-2) . (`ReadDir` c)) (bsTargets <> bsLocks)
@@ -393,11 +365,11 @@ instance MakesILP MetalOp where
   labelLabelledArg _ _ (L x y) = LOp x y 0
 
   getClusterArg :: LabelledArgOp MetalOp env a -> BackendClusterArg MetalOp a
-  getClusterArg (LOp _ _ _) = BCAN
+  getClusterArg (LOp {}) = BCAN
   -- For each label: If the output is manifest, then its direction is negative (i.e. not in a backpermuted order)
   finalize g = map NegativeDirIfManifest (S.toList (g^.writeEdges))
 
-  encodeBackendClusterArg (BCAN) = intHost $(hashQ ("BCAN" :: String))
+  encodeBackendClusterArg BCAN = intHost $(hashQ ("BCAN" :: String))
 
 inputConstraints :: Node Comp -> Nodes Comp -> [Constraint]
 inputConstraints c = map (`SameFoldSizeIfFused` c) . S.toList
