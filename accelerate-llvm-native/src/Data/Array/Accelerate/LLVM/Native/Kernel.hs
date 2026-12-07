@@ -13,7 +13,9 @@
 module Data.Array.Accelerate.LLVM.Native.Kernel (
   NativeKernel(..),
   NativeKernelMetadata(..),
-  KernelType
+  KernelType,
+  linkNativeKernel,
+  thLinkNativeKernelObject,
 ) where
 
 -- accelerate
@@ -44,11 +46,16 @@ import Foreign.Ptr
 import Prettyprinter
 import Data.String
 import Language.Haskell.TH (CodeQ)
+import qualified Language.Haskell.TH.Syntax as TH
+
+-- | either a code of fun pointer (native foreign) or object file contents
+data NativeKernelObject env
+    = NativeKernelObjectFgn (FunPtr (KernelType env)) (CodeQ (FunPtr (KernelType env)))
+    | NativeKernelObject (ObjectR (KernelType env))
 
 data NativeKernel env where
   NativeKernel
-    :: { kernelFunction   :: !(Lifetime (FunPtr (KernelType env)))
-       , kernelObject     :: !(Either (CodeQ (FunPtr (KernelType env))) (ObjectR (KernelType env))) -- either a code of fun pointer (native foreign) or object file contents
+    :: { kernelObject     :: !(NativeKernelObject env)
        , kernelId         :: {-# UNPACK #-} !ShortByteString
        , kernelUID        :: {-# UNPACK #-} !UID
        -- Note: [Kernel Memory]
@@ -66,7 +73,7 @@ data NativeKernel env where
 
 instance NFData' NativeKernel where
   -- TODO: rnf kernelObject, alternative we could ensure that the value doesn't have thunks in the first place.
-  rnf' (NativeKernel fn !_ !_ !_ !_ s l) = unsafeGetValue fn `seq` rnf s `seq` rnf l
+  rnf' (NativeKernel !_ !_ !_ !_ s l) = rnf s `seq` rnf l
 
 newtype NativeKernelMetadata f =
   NativeKernelMetadata { kernelArgsSize :: Int }
@@ -74,6 +81,34 @@ newtype NativeKernelMetadata f =
 
 instance NFData' NativeKernelMetadata where
   rnf' (NativeKernelMetadata sz) = rnf sz
+
+linkNativeKernel :: NativeKernel env -> Lifetime (FunPtr (KernelType env))
+linkNativeKernel = linkNativeKernelObject . kernelObject
+
+linkNativeKernelObject :: NativeKernelObject env -> Lifetime (FunPtr (KernelType env))
+linkNativeKernelObject (NativeKernelObjectFgn funPtr _) =
+    unsafePerformIO (newLifetime funPtr)
+linkNativeKernelObject (NativeKernelObject obj) =
+    unsafePerformIO $ evalLLVM defaultTarget $ link obj
+
+thLinkNativeKernelObject :: forall env. NativeKernelObject env -> CodeQ (FunPtr (KernelType env))
+thLinkNativeKernelObject (NativeKernelObjectFgn _ codeFunPtr) = codeFunPtr
+thLinkNativeKernelObject (NativeKernelObject obj) = TH.joinCode $ do
+    TH.addForeignFilePath TH.RawObject (staticObjPath obj)
+
+    -- let cName = objSym obj
+    -- hsName <- TH.newName "kernel"
+
+    -- TODO: we need to either have TypeQ version of KernelType env
+    -- or just FFI import at "close-enough" function pointer type and cast.
+    -- let ty = [| Double -> Double |]
+
+    -- TH.addTopDecls $ singleton $ TH.ForeignD $ TH.ImportF TH.CCall TH.Safe cName hsName ty
+    -- let codeFunPtr :: CodeQ (FunPtr (KernelType env)
+    --     codeFunPtr = TH.unsafeCodeCoerce $ TH.varE hsName
+
+    fail "TODO"
+    -- return $ codeFunPtr
 
 instance IsKernel NativeKernel where
   type KernelOperation NativeKernel = NativeOp
@@ -88,11 +123,9 @@ instance IsKernel NativeKernel where
       unsafePerformIO $ evalLLVM defaultTarget $ do
         (sz, module') <- codegen fullName env cluster args
         !obj <- compile uid (fromString $ fullName) module'
-        funPtr <- link obj
-        return $ NativeKernel funPtr (Right obj) (fromString $ fullName) uid sz detail brief
+        return $ NativeKernel (NativeKernelObject obj) (fromString $ fullName) uid sz detail brief
   compileKernel (ExecSingle op@(NForeign name _ kernelMem !funPtr !codeFunPtr)) = FirstOrderKernel $ NativeKernel
-      (unsafePerformIO $ newLifetime funPtr)
-      (Left codeFunPtr)
+      (NativeKernelObjectFgn funPtr codeFunPtr)
       (fromString $ fullName)
       uid
       kernelMem
@@ -110,9 +143,9 @@ instance PrettyKernel NativeKernel where
     where
       go :: OpenKernelFun NativeKernel env t -> Adoc
       go (KernelFunLam _ f) = go f
-      go (KernelFunBody (NativeKernel _ _ name _ _ "" _))
+      go (KernelFunBody (NativeKernel _ name _ _ "" _))
         = fromString $ take 32 $ toString name
-      go (KernelFunBody (NativeKernel _ _ name _ _ detail brief))
+      go (KernelFunBody (NativeKernel _ name _ _ detail brief))
         = fromString (take 32 $ toString name)
         <+> flatAlt (group $ line' <> "-- " <> desc)
           ("{- " <> desc <> " -}")

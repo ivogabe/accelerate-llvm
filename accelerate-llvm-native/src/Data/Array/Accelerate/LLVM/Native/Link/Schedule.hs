@@ -833,12 +833,12 @@ convert False (Awhile SplitDefault SplitDefault io (Slam lhsInput (Slam lhsBool 
 -- Effects
 convert inAwhile (Effect effect@(Exec _ kernel kargs) next)
   | Exists2 next1 <- convert inAwhile next
-  , (kFunPtr, kMemorySize) <- kernelFun kernel
+  , (kFunPtr, kernelInitPtr, kMemorySize) <- kernelFun kernel
   , (argsTp, argsTp') <- kernelArgsTp kargs kMemorySize =
   Exists2 $ Phase1{
     blockCount = blockCount next1 + 1,
     importsType = TupRsingle kernelTp `TupRpair` importsType next1,
-    importsInit = TupRsingle (unsafeGetFunPtr kernel) `TupRpair` importsInit next1,
+    importsInit = TupRsingle (return kernelInitPtr) `TupRpair` importsInit next1,
     importedLifetimes = kFunPtr : importedLifetimes next1,
     stateType = TupRsingle argsTp `TupRpair` stateType next1,
     varsFree = varsFree next1 `IdxSet.union` effectFreeVars effect,
@@ -1563,14 +1563,12 @@ storeKernelArgs structVars localVars (SArgBuffer _ (Var tp idx) :>: sargs) struc
       _ -> internalError "Buffer impossible"
 storeKernelArgs _ _ ArgsNil _ _ = return ()
 
--- Safety: see unsafeGetPtrFromLifetimeFunPtr
-unsafeGetFunPtr :: OpenKernelFun NativeKernel env f -> IO (Ptr (Struct Int8))
-unsafeGetFunPtr (KernelFunLam _ f) = unsafeGetFunPtr f
-unsafeGetFunPtr (KernelFunBody kernel) = return $ castPtr $ unsafeGetPtrFromLifetimeFunPtr $ kernelFunction kernel
-
-kernelFun :: OpenKernelFun NativeKernel env f -> (Exists Lifetime, Int)
+-- Safety of second tuple value: see unsafeGetPtrFromLifetimeFunPtr
+kernelFun :: OpenKernelFun NativeKernel env f -> (Exists Lifetime, Ptr (Struct Int8), Int)
 kernelFun (KernelFunLam _ f) = kernelFun f
-kernelFun (KernelFunBody kernel) = (Exists $ kernelFunction kernel, kernelMemorySize kernel)
+kernelFun (KernelFunBody kernel) =
+    let !lifetime = linkNativeKernel kernel
+    in (Exists lifetime, castPtr (unsafeGetPtrFromLifetimeFunPtr lifetime), kernelMemorySize kernel)
 
 -- Releases any bindings that are not used according to 'used'
 -- Returns the environments with only variables in 'used'
