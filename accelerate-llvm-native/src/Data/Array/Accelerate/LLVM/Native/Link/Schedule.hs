@@ -838,7 +838,7 @@ convert inAwhile (Effect effect@(Exec _ kernel kargs) next)
   Exists2 $ Phase1{
     blockCount = blockCount next1 + 1,
     importsType = TupRsingle kernelTp `TupRpair` importsType next1,
-    importsInit = TupRsingle (return kernelInitPtr) `TupRpair` importsInit next1,
+    importsInit = TupRsingle (return $ castPtr kernelInitPtr) `TupRpair` importsInit next1,
     importedLifetimes = kFunPtr : importedLifetimes next1,
     stateType = TupRsingle argsTp `TupRpair` stateType next1,
     varsFree = varsFree next1 `IdxSet.union` effectFreeVars effect,
@@ -1564,11 +1564,11 @@ storeKernelArgs structVars localVars (SArgBuffer _ (Var tp idx) :>: sargs) struc
 storeKernelArgs _ _ ArgsNil _ _ = return ()
 
 -- Safety of second tuple value: see unsafeGetPtrFromLifetimeFunPtr
-kernelFun :: OpenKernelFun NativeKernel env f -> (Exists Lifetime, Ptr (Struct Int8), Int)
-kernelFun (KernelFunLam _ f) = kernelFun f
-kernelFun (KernelFunBody kernel) =
-    let !lifetime = linkNativeKernel kernel
-    in (Exists lifetime, castPtr (unsafeGetPtrFromLifetimeFunPtr lifetime), kernelMemorySize kernel)
+kernelFun :: KernelFun NativeKernel f -> (Exists Lifetime, Ptr (KernelType (SFunToEnv f)), Int)
+kernelFun fun = (Exists lifetime, unsafeGetPtrFromLifetimeFunPtr lifetime, kernelMemorySize kernel)
+  where
+    kernel = kernelFunKernel fun
+    !lifetime = linkNativeKernel kernel
 
 -- Releases any bindings that are not used according to 'used'
 -- Returns the environments with only variables in 'used'
