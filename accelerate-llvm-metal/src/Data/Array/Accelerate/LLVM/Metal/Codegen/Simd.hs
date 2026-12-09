@@ -52,15 +52,17 @@ import LLVM.AST.Type.Instruction
 -- In the specs is stated that the following types are allowed:
 -- the functions use the placeholder T to represent a scalar or vector of any integer or floating-point
 -- type, except:
--- • bool
--- • bfloat
--- • long
--- • ulong
--- • void
--- • size_t
--- • ptrdiff_t
+-- - bool
+-- - bfloat
+-- - long
+-- - ulong
+-- - void
+-- - size_t
+-- - ptrdiff_t
 --
--- TODO: not sure how  to ignore these types
+-- these types are accounted for by casting them 16-bit types to 32-bit,
+-- and splitting up larger types (such as longs) into 2 32-bit values.
+-- this follows the same pattern as the __shfl function in the PTX backend
 
 -- | Returns true if the current thread is the first
 --  active thread — the active thread with the
@@ -77,6 +79,9 @@ simdAny :: Operands Bool -> CodeGen Metal (Operands Bool)
 simdAny (OP_Bool p) = call (Lam BoolPrimType "expr" $ Body (PrimType BoolPrimType) Nothing "air.simd_any")
   (ArgumentsCons p [] ArgumentsNil)
   [NoUnwind, Convergent]
+
+-- TODO: simdBroadcastFirst and simdShuffle share quite some logic for converting values to 32-bit values
+-- This may be abstracted away
 
 -- | Broadcasts data from the first active thread
 --   (the active thread with the smallest index)
@@ -208,7 +213,7 @@ simdBroadcastFirst = go
 
     floating :: FloatingType s -> Operands s -> CodeGen Metal (Operands s)
     floating TypeFloat  a = simdBroadcastOp (scalarType @Float) a
-    floating TypeDouble _ = internalError "How did you get here? Double is not supported in Metal Backend"
+    floating TypeDouble _ = internalError "Double is not supported in Metal Backend"
     floating TypeHalf   a = do
       b <- A.bitcast scalarType (scalarType @Int16) a
       c <- integral integralType b

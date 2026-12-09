@@ -124,34 +124,35 @@ codeGenKernel name args body metadata =
     
     -- TODO: these values should probably be retrieved by asking the OS, for now it is hardcoded
     -- it should have the shape: !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
-    -- !0 = !{i32 2, !"SDK Version", [2 x i32] [i32 26, i32 5]}
+    -- !{i32 2, !"SDK Version", [2 x i32] [i32 26, i32 5]}
     let i32 = LP.PrimType (LP.Integer 32)
     addNamedMetadata "llvm.module.flags"
       [ Just (int2metadata 2)
       , Just (MetadataStringOperand "SDK Version")
       , Just $ MetadataPretty $ LP.ValMdValue $ LP.Typed (LP.Array 2 i32) (LP.ValArray i32 [LP.ValInteger 26, LP.ValInteger 5])]
 
-    -- !1 = !{i32 1, !"wchar_size", i32 4}
+    -- !{i32 1, !"wchar_size", i32 4}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 1), Just (MetadataStringOperand "wchar_size"), Just (int2metadata 4)]
 
-    -- !2 = !{i32 7, !"frame-pointer", i32 2}
+    -- !{i32 7, !"frame-pointer", i32 2}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "frame-pointer"), Just (int2metadata 2)]
 
-    -- !3 = !{i32 7, !"air.max_device_buffers", i32 31}
+    -- !{i32 7, !"air.max_device_buffers", i32 31}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "air.max_device_buffers"), Just (int2metadata 31)]
 
-    -- !4 = !{i32 7, !"air.max_constant_buffers", i32 31}
+    -- !{i32 7, !"air.max_constant_buffers", i32 31}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "air.max_constant_buffers"), Just (int2metadata 31)]
 
-    -- !5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
+    -- !{i32 7, !"air.max_threadgroup_buffers", i32 31}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "air.max_threadgroup_buffers"), Just (int2metadata 31)]
 
-    -- !6 = !{i32 7, !"air.max_textures", i32 128}
+    -- !{i32 7, !"air.max_textures", i32 128}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "air.max_textures"), Just (int2metadata 128)]
 
-    -- !7 = !{i32 7, !"air.max_read_write_textures", i32 8}
+    -- !{i32 7, !"air.max_read_write_textures", i32 8}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "air.max_read_write_textures"), Just (int2metadata 8)]
-    -- !8 = !{i32 7, !"air.max_samplers", i32 16}
+
+    -- !{i32 7, !"air.max_samplers", i32 16}
     addNamedMetadata "llvm.module.flags" [Just (int2metadata 7), Just (MetadataStringOperand "air.max_samplers"), Just (int2metadata 18)]
 
     pure result
