@@ -68,7 +68,9 @@ library
         template-haskell,
         filepath,
         process,
-        temporary
+        temporary,
+        pretty >= 1.1.3.6,
+        prettyprinter >= 1.7
 
     c-sources:        cbits/metal_context.m
     cc-options:       -fobjc-arc

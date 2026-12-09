@@ -36,13 +36,15 @@ import Foreign.Storable (alignment, sizeOf)
 import Data.Array.Accelerate.AST.Schedule (generateKernelNameAndDescription)
 import Data.Array.Accelerate.LLVM.Metal.Link
 import Data.Array.Accelerate.Pretty.Schedule
-import Data.ByteString.Short (ShortByteString)
 import Data.Array.Accelerate.LLVM.Metal.CodeGen.Base
 import Data.Array.Accelerate.LLVM.Metal.Target
 import LLVM.AST.Type.Module
 import Data.Array.Accelerate.LLVM.State
 import Crypto.Hash.XKCP
 import Data.Array.Accelerate.AST.Partitioned
+import qualified Data.ByteString.Char8 as Char8
+import Data.ByteString.Short                                        ( ShortByteString, fromShort )
+import Prettyprinter
 
 data MetalKernel env = MetalKernel
   { kernelInit       :: !(Maybe (MetalKernelPhase env))
@@ -75,7 +77,7 @@ data MetalKernelMetadata f = MetalKernelMetadata
   deriving Show
 
 instance NFData' MetalKernelMetadata where
-  rnf' (MetalKernelMetadata bytes align) = rnf bytes `seq` rnf align
+  rnf' (MetalKernelMetadata bytes al) = rnf bytes `seq` rnf al
 
 -- Simple aligment offset calculator
 alignArgumentOffset :: Int -> Int -> Int
@@ -141,9 +143,20 @@ compilePhase uid variant m = do
   return $ MetalKernelPhase obj linked name
 
 instance PrettyKernel MetalKernel where
-  prettyKernel =
-    PrettyKernelBody False $ \_ _kernel ->
-      fromString "still in the works"
+  prettyKernel = PrettyKernelFun go
+    where
+      go :: OpenKernelFun MetalKernel env t -> Adoc
+      go (KernelFunLam _ f) = go f
+      go (KernelFunBody (MetalKernel _ phase  _ _ _ _ "" _))
+        = fromString $ take 32 $ toString $ kernelPhaseId phase
+      go (KernelFunBody (MetalKernel _ phase  _ _ _ detail brief _))
+        = fromString (take 32 $ toString $ kernelPhaseId phase)
+        <+> flatAlt (group $ line' <> "-- " <> desc)
+          ("{- " <> desc <> " -}")
+        where desc = group $ flatAlt (fromString brief) (fromString detail)
+
+      toString :: ShortByteString -> String
+      toString = Char8.unpack . fromShort
 
 operationName :: MetalOp Fusible t -> (Int, String, String)
 operationName = \case
