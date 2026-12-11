@@ -40,7 +40,7 @@ instance Downcast (Module t) LP.Module where
   downcast (Module _name dataLayout target main types globals decls namedMd unnamedMd) =
     LP.Module
       { LP.modSourceName = Nothing
-      , LP.modTriple     = target 
+      , LP.modTriple     = target
       , LP.modDataLayout = dataLayout
       , LP.modTypes      = types
       , LP.modNamedMd    = namedMd

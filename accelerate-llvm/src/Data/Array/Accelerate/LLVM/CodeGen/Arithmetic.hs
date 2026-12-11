@@ -264,7 +264,7 @@ rotateL t x i
            p    = ScalarPrimType (SingleScalarType (NumSingleType (IntegralNumType t)))
            x'   = op t x
        i' <- fromIntegral integralType (IntegralNumType t) i
-       r  <- call 
+       r  <- call
           (lamUnnamed p $ lamUnnamed p $ lamUnnamed p $ Body (PrimType p) Nothing fshl)
           (ArgumentsCons x' [] $ ArgumentsCons x' [] $ ArgumentsCons (op t i') [] ArgumentsNil)
           [NoUnwind, ReadNone]
@@ -278,7 +278,7 @@ rotateR t x i
            p    = ScalarPrimType (SingleScalarType (NumSingleType (IntegralNumType t)))
            x'   = op t x
        i' <- fromIntegral integralType (IntegralNumType t) i
-       r  <- call 
+       r  <- call
           (lamUnnamed p $ lamUnnamed p $ lamUnnamed p $ Body (PrimType p) Nothing fshr)
           (ArgumentsCons x' [] $ ArgumentsCons x' [] $ ArgumentsCons (op t i') [] ArgumentsNil)
           [NoUnwind, ReadNone]
@@ -824,7 +824,7 @@ hash key = do
 
   -- key = (key + (key << 3)) + (key << 8); // key * 265
   key3 <- mul numType key2 (liftWord64 265)
-  
+
   -- key = key ^ (key >> 14);
   key4 <- shiftR TypeWord64 key3 (liftInt 14) >>= xor TypeWord64 key3
 

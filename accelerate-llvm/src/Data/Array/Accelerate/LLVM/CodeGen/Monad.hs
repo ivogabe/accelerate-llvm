@@ -171,11 +171,11 @@ codeGenFunction linkage name returnTp bind body = do
     typeDefs = map (\(n,t) -> LP.TypeDecl (labelToPrettyI n) t) $ HashMap.toList $ typedefTable st
     globals = HashMap.elems (globalvarTable st)
     declares = HashMap.elems (fundeclTable st)
-    
+
     unnamedMd1 = createMetadata (metadataTable st)
     (namedMd, unnamedMd2) = createNamedMetadata (length $ metadataTable st) (namedMetadataTable st)
 
-  return 
+  return
     ( a
     , Module
       { moduleName             = name

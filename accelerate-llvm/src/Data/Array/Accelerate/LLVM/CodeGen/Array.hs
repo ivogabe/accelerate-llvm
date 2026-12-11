@@ -273,7 +273,7 @@ tupleStore :: forall e arch. TypeR e -> TupR Operand (Distribute Ptr (BufferEltR
 tupleStore TupRunit _ _ = return ()
 tupleStore (TupRpair t1 t2) (TupRpair p1 p2) (OP_Pair v1 v2) =
   tupleStore t1 p1 v1 >> tupleStore t2 p2 v2
-tupleStore (TupRsingle tp) (TupRsingle ptr) value 
+tupleStore (TupRsingle tp) (TupRsingle ptr) value
   | Refl <- reprIsSingle @PrimType @(BufferEltR e) @Ptr $ bufferEltR tp =
     store NonVolatile tp ptr (op tp value) Nothing
 tupleStore _ _ _ = internalError "Tuple mismatch"

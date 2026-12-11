@@ -265,4 +265,4 @@ bindWorkRange shr
   = (case (eq1, eq2) of (Refl, Refl) -> Refl, funStart . funEnd, opStart, opEnd)
   where
     tp = shapeType shr
-    
+
