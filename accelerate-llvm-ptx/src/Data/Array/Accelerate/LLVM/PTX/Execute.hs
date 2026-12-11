@@ -61,7 +61,7 @@ import Data.Array.Accelerate.LLVM.PTX.State
 import qualified Foreign.CUDA.Driver                                as CUDA
 --import qualified Foreign.CUDA.Driver.Stream                         as CUDA
 
-import Control.Monad                                                ( forM_, unless )
+import Control.Monad                                                ( forM_, when, unless )
 import Control.Monad.Reader                                         ( asks )
 import Control.Monad.State                                          ( liftIO )
 import Control.Concurrent.MVar
@@ -184,14 +184,13 @@ executeEffect env = \case
 
       -- Allocate kernel memory
       -- TODO: Pre-allocate these like we do in Native, instead of allocating them per kernel launch?
-      (kernelMemoryLifetime, kernelMemoryPtr) <-
+      kernelMemoryPtr <-
         if kernelMemorySize kernel == 0 then
-          return (Nothing, CUDA.nullDevPtr)
+          return CUDA.nullDevPtr
         else do
-          PTXBuffer _ lifetime <- mallocDevice (scalarTypeWord8) (kernelMemorySize kernel)
-          return (Just lifetime, unsafeGetValue lifetime)
+          liftIO $ CUDA.mallocArray (kernelMemorySize kernel) :: Par (CUDA.DevicePtr Word8)
 
-      let (lifetimes, intArgs, args') = kernelArgs env args
+      let (intArgs, args') = kernelArgs env args
       let intArgs' = reverse intArgs
       let n = product
             $ fmap (\idx -> fromMaybe (internalError "Expected Int argument for kernel grid size") $ intArgs' Prelude.!! idxToInt idx)
@@ -223,19 +222,18 @@ executeEffect env = \case
       -- Ensure 'touchLifetime' is called when we next synchronise.
       cleanUpTouchLifetime $ kernelPhaseLinked $ kernelMain kernel
 
-      mapM_ (\(Exists l) -> cleanUpTouchLifetime l) lifetimes
-      case kernelMemoryLifetime of
-        Just l -> cleanUpTouchLifetime l
-        Nothing -> return ()
+      when (kernelMemoryPtr /= CUDA.nullDevPtr) $ do
+        -- TODO: Change to cudaFreeAsync, instead of using cleanUpIO
+        cleanUpIO $ CUDA.free kernelMemoryPtr
+
       liftPar (asks ptxLocks) >>= cleanUpTouchLifetime
     PTXKernelForeign (PTXForeignKernel _ fun) -> do
       -- Execute a foreign kernel.
       -- These 'kernels' are represented as host-side functions, and these may
       -- start any actual GPU kernels on the CUDA Stream passed to them.
       stream <- asks ptxStream
-      let (args', lifetimes) = kernelForeignArgs @() env args ()
+      let args' = kernelForeignArgs @() env args ()
       ForeignCleanup cleanUp <- liftIO $ fun stream args'
-      mapM_ (\(Exists l) -> cleanUpTouchLifetime l) lifetimes
       mapM_ cleanUpIO cleanUp
   SignalAwait signals -> do
     stream <- asks ptxStream
@@ -289,8 +287,8 @@ launch kernel stream n kernelMemory locks args = do
   let smem = kernelObjSharedMemBytes obj
   CUDA.launchKernel (kernelObjFun obj) grid cta smem (Just stream) (CUDA.VArg kernelMemory : CUDA.VArg locks : reverse args)
 
-kernelArgs :: Gamma env -> SArgs env f -> ([Exists Lifetime], [Maybe Int], [CUDA.FunParam])
-kernelArgs _ ArgsNil = ([], [], [])
+kernelArgs :: Gamma env -> SArgs env f -> ([Maybe Int], [CUDA.FunParam])
+kernelArgs _ ArgsNil = ([], [])
 kernelArgs env (SArgScalar (Var tp idx) :>: args) = case prj' idx env of
   ValueScalar _ value
     | ScalarDict <- scalarDict tp ->
@@ -300,20 +298,20 @@ kernelArgs env (SArgScalar (Var tp idx) :>: args) = case prj' idx env of
           SingleScalarType (NumSingleType (IntegralNumType TypeInt)) -> Just value
           _ -> Nothing
       in
-        (lifetimes, intArg : intArgs, CUDA.VArg value : args')
+        (intArg : intArgs, CUDA.VArg value : args')
   _ -> internalError "Scalar impossible"
   where
-    (lifetimes, intArgs, args') = kernelArgs env args
+    (intArgs, args') = kernelArgs env args
 kernelArgs env (SArgBuffer _ (Var _ idx) :>: args) = case prj' idx env of
-  ValueBuffer (PTXBuffer _ lifetime) ->
-    (Exists lifetime : lifetimes, Nothing : intArgs, CUDA.VArg (unsafeGetValue lifetime) : args')
+  ValueBuffer (PTXBuffer _ _ ptr) ->
+    (Nothing : intArgs, CUDA.VArg ptr : args')
   ValueScalar _ _ -> internalError "Scalar impossible"
   where
-    (lifetimes, intArgs, args') = kernelArgs env args
+    (intArgs, args') = kernelArgs env args
 
 -- @accum@ is ambiguous; explicit type applications are needed.
-kernelForeignArgs :: forall accum env f. Gamma env -> SArgs env f -> ForeignArgs accum -> (ForeignArgs (SFunToEnv' f accum), [Exists Lifetime])
-kernelForeignArgs _ ArgsNil accum = (accum, [])
+kernelForeignArgs :: forall accum env f. Gamma env -> SArgs env f -> ForeignArgs accum -> ForeignArgs (SFunToEnv' f accum)
+kernelForeignArgs _ ArgsNil accum = accum
 kernelForeignArgs env (SArgScalar (Var (tp :: ScalarType e) idx) :>: args) accum =
   case prj' idx env of
     ValueScalar _ value
@@ -321,9 +319,8 @@ kernelForeignArgs env (SArgScalar (Var (tp :: ScalarType e) idx) :>: args) accum
     _ -> internalError "Scalar impossible"
 kernelForeignArgs env (SArgBuffer _ (Var (_ :: GroundR (Buffer e)) idx) :>: args) accum =
   case prj' idx env of
-    ValueBuffer (PTXBuffer _ lifetime) ->
-      (Exists lifetime :) <$>
-        kernelForeignArgs @(accum, Buffer e) env args (accum, unsafeGetValue lifetime)
+    ValueBuffer (PTXBuffer _ _ ptr) ->
+      kernelForeignArgs @(accum, Buffer e) env args (accum, ptr)
     ValueScalar _ _ -> internalError "Scalar impossible"
 
 evalArrayInstr :: Gamma env -> EvalArrayInstr Par (ArrayInstr env)

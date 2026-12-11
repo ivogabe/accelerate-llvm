@@ -65,6 +65,8 @@ type RefCount = Int
 
 releaseValueBy :: Int -> Value t -> Par ()
 releaseValueBy refs = \case
+  ValueBuffer buffer ->
+    bufferReleaseAsyncBy refs buffer
   ValueSignal s ->
     liftIO $ signalReleaseBy refs s
   -- SignalResolvers do not contribute to the reference count of a PTXSignal
@@ -75,6 +77,8 @@ releaseValueBy refs = \case
 
 retainValueBy :: Int -> Value t -> Par ()
 retainValueBy refs = \case
+  ValueBuffer buffer ->
+    liftIO $ bufferRetainBy refs buffer
   ValueSignal s ->
     liftIO $ signalRetainBy refs s
   ValueRef r ->
@@ -300,6 +304,7 @@ baseToValues (TupRsingle BaseRsignalResolver `TupRpair` TupRsingle (BaseRrefWrit
           ValueBuffer x -> x
           _ -> internalError "Buffer impossible"
     buffer <- copyToHost tp ptxBuffer
+    bufferReleaseAsyncBy 1 ptxBuffer
     liftIO $ writeIORef output buffer
     block
     liftIO $ putMVar mvar ()
