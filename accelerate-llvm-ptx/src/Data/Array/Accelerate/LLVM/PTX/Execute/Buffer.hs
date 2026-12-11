@@ -44,10 +44,8 @@ mallocDevice tp size = do
   -- Since zero-sized arrays are not that common, this is probably fine.
   let size' = max size 1
   let byteSize = scalarTypeSize tp * size'
-  devicePtr <- liftIO $ CUDA.mallocArray byteSize
-  -- TODO: use cudaMallocAsync instead of cudaMalloc? Should probably work
-  -- (with perhaps minor changes) since all of our operations are already
-  -- linked to a stream.
+  stream <- asks ptxStream
+  devicePtr <- liftIO $ CUDA.mallocArrayAsync byteSize stream
   return $ PTXBuffer refCount size' $ CUDA.castDevPtr (devicePtr :: CUDA.DevicePtr Word8)
 
 copyToDevice :: ScalarType t -> Buffer t -> Par (PTXBuffer t)
@@ -55,8 +53,8 @@ copyToDevice tp (Buffer hostPtr) = do
   refCount <- liftIO $ newIORef 1
   byteSize <- liftIO $ withForeignPtr hostPtr (memoryByteSize . castPtr)
   let byteSize' = max 1 $ fromIntegral byteSize
-  devicePtr <- liftIO (CUDA.mallocArray byteSize')
   stream <- asks ptxStream
+  devicePtr <- liftIO $ CUDA.mallocArrayAsync byteSize' stream
   hostPtr1 <- liftIO $ withForeignPtr hostPtr (return . castPtr)
 
   -- Register the buffer to CUDA
@@ -127,8 +125,19 @@ bufferReleaseSyncBy refs (PTXBuffer refCount _ array) = do
   when (old == refs) $ CUDA.free array
 
 bufferReleaseAsyncBy :: Int -> PTXBuffer t -> Par ()
-bufferReleaseAsyncBy refs buffer =
-  -- TODO: Check if refCount = 1, and then perform cudaFreeAsync.
-  -- If refCount > 1, we should still call bufferReleaseSyncBy and use the sync
-  -- cudaFree.
-  cleanUpIO $ bufferReleaseSyncBy refs buffer
+bufferReleaseAsyncBy refs buffer@(PTXBuffer refCount _ array) = do
+  count <- liftIO $ readIORef refCount
+  if count == 1 then do
+    -- If the reference count is 1, we are the only user of this buffer
+    -- (at this point, and in the future). Hence we can directly schedule
+    -- the deallocation of this buffer on the current stream.
+    stream <- asks ptxStream
+    liftIO $ CUDA.freeAsync array stream
+  else
+    -- If the reference count is not 1, then this buffer might be in use via
+    -- different streams. We thus cannot use cuMemFreeAsync directly.
+    -- Instead, we perform the decrement of the reference count later on the
+    -- host.
+    -- TODO: We could consider to perform additional synchronisation using
+    -- events, to synchronise the access to this buffer from multiple streams.
+    cleanUpIO $ bufferReleaseSyncBy refs buffer
