@@ -60,8 +60,7 @@ import LLVM.AST.Type.Instruction
 -- - size_t
 -- - ptrdiff_t
 --
--- these types are accounted for by casting them 16-bit types to 32-bit,
--- and splitting up larger types (such as longs) into 2 32-bit values.
+-- these types are accounted for by splitting up larger types (such as longs) into 2 32-bit values.
 -- this follows the same pattern as the __shfl function in the PTX backend
 
 -- | Returns true if the current thread is the first
@@ -283,6 +282,8 @@ simdShuffleUp   = simdShuffle Up
 simdShuffleDown = simdShuffle Down
 simdShuffleXOR  = simdShuffle XOR
 
+-- | Performs a SIMD-group shuffle
+-- The implementation closely follows that of __shfl in the PTX backend.
 simdShuffle
   :: ShuffleOp
   -> TypeR a
@@ -422,7 +423,7 @@ simdShuffle sop tR val delta = go tR val
     floating TypeFloat  a =  do
       d <-  delta'
       shuffleOp sop ShuffleFloat d a
-    floating TypeDouble _ = internalError "How did you get here? Double is not supported in Metal Backend"
+    floating TypeDouble _ = internalError "Double is not supported in Metal Backend"
     floating TypeHalf   a = do
       b <- A.bitcast scalarType (scalarType @Int16) a
       c <- integral integralType b

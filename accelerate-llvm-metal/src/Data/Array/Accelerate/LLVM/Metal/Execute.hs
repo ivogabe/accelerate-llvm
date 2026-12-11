@@ -142,7 +142,8 @@ withKernelMemory context bs action
   | bs == 0 = action Nothing
   | otherwise = Buffer.withNewBuffer context bs (action . Just)
 
--- launches a kernel
+-- submits a kernel and waits for GPU completion
+-- temporary buffers may released after the surrounding allocation scope ends
 launch
   :: KernelObject
   -> MetalBuffer

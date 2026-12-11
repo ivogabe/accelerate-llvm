@@ -40,7 +40,6 @@ compile uid name module' = do
       source = P.render (P.ppLLVM llvmVer (P.ppModule ast))
 
   liftIO $ do
-    -- writeFile ("/tmp/accelerate-generated" ++ show uid ++ ".ll") source
     withTempDirectory (takeDirectory libraryPath) "metal-build-" $ \dir -> do
       let llvmFile = dir </> "kernel.ll"
           airFile  = dir </> "kernel.air"
@@ -57,7 +56,6 @@ compile uid name module' = do
    }
 
 -- this function runs xcrun with the given arguments above
--- for now this is enough because we only pass on simple generate file
 execXcrun :: [String]  -> IO ()
 execXcrun args = do
   (status, output, errors) <- readProcessWithExitCode "xcrun" args ""

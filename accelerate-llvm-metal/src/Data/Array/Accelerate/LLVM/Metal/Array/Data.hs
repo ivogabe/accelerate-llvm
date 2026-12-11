@@ -16,9 +16,9 @@ import Data.Array.Accelerate.LLVM.Metal.Context (Context, withContext)
 import Data.Array.Accelerate.LLVM.Metal.FFI (RawBuffer)
 
 data MetalBuffer = MetalBuffer
-  { bufferContext :: !Context
-  , bufferBytes   :: !Int
-  , bufferHandle  :: !(Maybe (ForeignPtr RawBuffer))
+  { bufferContext :: !Context -- necessary to ensure the context stays reachable 
+  , bufferBytes   :: !Int     -- size of the buffer
+  , bufferHandle  :: !(Maybe (ForeignPtr RawBuffer)) -- Nothing represents a zero-sized allocation which becomes a nullPtr at runtime
   }
 
 -- the pointer must not escape the callback
@@ -35,5 +35,4 @@ withOptionalBuffer (Just buffer) action = withBuffer buffer action
 
 releaseBuffer :: MetalBuffer -> IO ()
 releaseBuffer = maybe (pure ()) finalizeForeignPtr . bufferHandle
-
 

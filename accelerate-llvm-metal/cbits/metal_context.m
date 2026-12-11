@@ -283,7 +283,7 @@ int acc_metal_run_kernel(void *context_pointer, void *pipeline_pointer,
     [encoder setBuffer:locks offset:0 atIndex:1];
     [encoder setBuffer:memory offset:0 atIndex:2];
 
-    // Conservitavely declare both reads and writes for now
+    // Conservatively declare both reads and writes for now
     for (size_t i = 0; i < resource_count; ++i) {
       id<MTLBuffer> resource = (__bridge id<MTLBuffer>)resources[i];
       [encoder useResource:resource

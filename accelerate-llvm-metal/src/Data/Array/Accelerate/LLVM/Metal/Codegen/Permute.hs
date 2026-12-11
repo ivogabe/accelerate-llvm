@@ -21,6 +21,7 @@ import LLVM.AST.Type.Instruction.RMW
 import LLVM.AST.Type.Instruction.Volatile
 
 -- Number of locks in the array of locks
+-- represents individual locks bits and not the amount of Word32s stored.
 lockArraySize :: Int
 lockArraySize = 16 * 1024 * 8
 

@@ -85,6 +85,13 @@ codegen name env cluster args
     independentLoopDepth = flatClusterIndependentLoopDepth flat
     loopDepth = flatClusterLoopDepth flat
 
+-- Variant of 'codegen' that parallelises over the first 'parallelDepth'
+-- dimensions, which are assumed to be independent (e.g. contain no folds and
+-- scans on those dimensions).
+--
+-- 'parallelDepth <= flatClusterIndependentLoopDepth flat' should hold (but is
+-- not checked in this function)
+--
 codegenIndependent
   :: forall env.
      LLVM.Result (MarshalFun env) ~ ()
@@ -170,6 +177,7 @@ metalEnvFields (Push env arg) = TupRpair (metalEnvFields env) (TupRsingle (metal
 
 -- TODO: it is maybe not such a good idea to replace the bindEnvFromStruct call
 -- with a purpose built bindMetalEnvFromStruct for scalability purposes
+-- This function has been introduced because Metal requires different address spaces handling than bindEnvFromStruct provides
 bindMetalEnvFromStruct
   :: forall env. Env AccessGroundR env
   -> (PrimType (Struct (MarshalEnv env)), CodeGen Metal (), Gamma env)
