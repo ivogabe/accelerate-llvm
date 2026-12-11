@@ -67,17 +67,15 @@ releaseValueBy :: Int -> Value t -> Par ()
 releaseValueBy refs = \case
   ValueSignal s ->
     liftIO $ signalReleaseBy refs s
-  ValueSignalResolver s ->
-    liftIO $ signalReleaseBy refs s
+  -- SignalResolvers do not contribute to the reference count of a PTXSignal
   ValueRef r ->
     refReleaseBy refs r
+  -- OutputRefs do not contribute to the reference count of a PTXRef
   _ -> return () -- TODO: Handle reference counts of other objects
 
 retainValueBy :: Int -> Value t -> Par ()
 retainValueBy refs = \case
   ValueSignal s ->
-    liftIO $ signalRetainBy refs s
-  ValueSignalResolver s ->
     liftIO $ signalRetainBy refs s
   ValueRef r ->
     refRetainBy refs r
@@ -89,8 +87,13 @@ retainValueBy refs = \case
 -- event in some stream *before* it waits on it in another stream. Since we
 -- cannot guarantee that in general, we put the Event in an MVar. The MVar
 -- is written to in SignalResolve and read (not taken) in SignalAwait.
+--
+-- The reference count is the number of references as a Signal, plus one if
+-- the PTXSignal is unresolved. We thus only count Signals (the wait-side), not
+-- SignalResolvers (the resolve-side). All SignalResolvers together count as
+-- one, until the PTXSignal is resolved. The PTXSignal may only be resolved
+-- once.
 data PTXSignal = PTXSignal !(IORef RefCount) !(MVar Event)
--- TODO: Can we count only the Signals, not SignalResolvers, in the reference count?
 
 -- | Creates a new unresolved PTXSignal. The reference count is set to two,
 -- since we always need one resolve-side (SignalResolver) and one wait-side

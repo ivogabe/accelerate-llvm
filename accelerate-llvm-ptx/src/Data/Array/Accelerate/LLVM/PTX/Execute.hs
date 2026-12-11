@@ -246,10 +246,16 @@ executeEffect env = \case
       ValueScalar _ _ -> internalError "Signal impossible"
   SignalResolve signals -> do
     stream <- asks ptxStream
-    forM_ signals $ \signal -> case prj' signal env of
-      ValueSignalResolver (PTXSignal _ eventVar) -> do
+    -- TODO: Instead of creating an Event per signal, we could consider to
+    -- create one Event for the entire SignalResolve. We do need to introduce
+    -- an additional layer of reference counting then, since multiple
+    -- PTXSignals will then point to the same SignalResolve.
+    forM_ signals $ \signalIdx -> case prj' signalIdx env of
+      ValueSignalResolver signal@(PTXSignal _ eventVar) -> do
         event <- liftPar $ Event.waypoint stream
         liftIO $ putMVar eventVar event
+        -- SignalResolvers contribute to ref count as 1, until signal is resolved
+        liftIO $ signalReleaseBy 1 signal
       ValueScalar _ _ -> internalError "SignalResolver impossible"
   RefWrite refVar valueVar
     | ValueOutputRef r <- prj' (varIdx refVar) env
