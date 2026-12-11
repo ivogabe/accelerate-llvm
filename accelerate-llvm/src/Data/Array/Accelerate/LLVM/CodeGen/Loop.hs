@@ -338,11 +338,11 @@ masked tp condition whenTrue = do
   blockExit  <- newBlock "mask.exit"
 
   _ <- cbr condition blockTrue blockExit
-  
+
   setBlock blockTrue
   result <- whenTrue
   blockTrueEnd <- getBlock
   _ <- br blockExit
 
   setBlock blockExit
-  phi tp [(result, blockTrueEnd), (undefs tp, blockEntry)] 
+  phi tp [(result, blockTrueEnd), (undefs tp, blockEntry)]

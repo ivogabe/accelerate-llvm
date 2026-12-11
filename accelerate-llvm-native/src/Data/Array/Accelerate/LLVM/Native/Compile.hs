@@ -78,7 +78,7 @@ compile uid name module' = do
         withTargetLibraryInfo triple $ \libinfo -> do
           -- dump llvm
           -- hPutStrLn stderr . T.unpack . decodeUtf8 =<< moduleLLVMAssembly mdl
-          
+
           optimiseModule datalayout (Just machine) (Just libinfo) mdl
 
           -- putStrLn . T.unpack . decodeUtf8 =<< moduleLLVMAssembly mdl

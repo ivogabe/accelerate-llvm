@@ -421,7 +421,7 @@ bindEnvArgs environment =
             _ <- call'
               (lamUnnamed (primType @Int64)
                 $ lamUnnamed (primType @(Ptr Word8))
-                $ LLVM.Body (PrimType (primType @(Ptr Word8))) Nothing (Label "llvm.invariant.start.p0")) 
+                $ LLVM.Body (PrimType (primType @(Ptr Word8))) Nothing (Label "llvm.invariant.start.p0"))
               -- Note: we use 'name' as a Word8 pointer here, instead of a pointer to 'tp'.
               -- This is allowed, as LLVM now has a single concrete pointer type,
               -- instead of a parameterized pointer type.
@@ -456,7 +456,7 @@ declareAliasScopes mutOutCount = do
   -- 6 + 3 * k is the list containing only this scope
   -- 7 + 3 * k is the list containing all other scopes,
   --   i.e. the noalias list of the kth Out or Mut buffer
-  
+
   let allScopes = [ 2 + 3 * k | k <- [0 .. mutOutCount + 1] ]
   _ <- addMetadata (\_ -> map (Just . MetadataNodeOperand . MetadataNodeReference) allScopes)
   forM_ allScopes $ \scope -> do
@@ -504,7 +504,7 @@ bindEnvFromStruct environment =
           )
     go _ Empty = (return (), Empty, 0, 0, 0)
     go toTupleIdx (Push env (AccessGroundRscalar tp))
-      | Refl <- marshalScalarArg tp = 
+      | Refl <- marshalScalarArg tp =
         ( do
             instr_ $ downcast $
               namePtr := GetElementPtr (gepStruct (bufferEltR tp) operandEnv $ toTupleIdx $ TupleIdxRight TupleIdxSelf)
@@ -567,7 +567,7 @@ bindEnvFromStruct environment =
             _ <- call'
               (lamUnnamed (primType @Int64)
                 $ lamUnnamed (primType @(Ptr Word8))
-                $ LLVM.Body (PrimType (primType @(Ptr Word8))) Nothing (Label "llvm.invariant.start.p0")) 
+                $ LLVM.Body (PrimType (primType @(Ptr Word8))) Nothing (Label "llvm.invariant.start.p0"))
               -- Note: we use 'name' as a Word8 pointer here, instead of a pointer to 'tp'.
               -- This is allowed, as LLVM now has a single concrete pointer type,
               -- instead of a parameterized pointer type.

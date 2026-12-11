@@ -1987,7 +1987,7 @@ putArrayDescriptor structVars localVars (ArrayDescriptor shr sh buffer) = do
 
   printShape shr
 
-  case shr of 
+  case shr of
     ShapeRz -> do
       printString "["
       printAtIndex buffer $ A.liftInt 0

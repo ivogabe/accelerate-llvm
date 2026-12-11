@@ -65,7 +65,7 @@ detectRMW fun
   -- If the old value is not used (i.e. permute const) then we can just
   -- store the new value directly. Since we do not require the return value
   -- we can do this for any scalar value with a regular Store.
-  -- 
+  --
   -- However, as we use an unzipped struct-of-array representation for product
   -- types, this is not possible if 'e' is a pair. Previous versions of
   -- Accelerate did allow this, with a risk for inconsistent data due to non-

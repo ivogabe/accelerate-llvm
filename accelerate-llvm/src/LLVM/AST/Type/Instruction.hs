@@ -207,7 +207,7 @@ data Instruction a where
                   -> Operand (Ptr a)
                   -> Maybe Align
                   -> Instruction a
-  
+
   AtomicLoad      :: ScalarType a -- If this is a Vector type, the size should be a power of two
                   -> Operand (Ptr a) -- Must be aligned to the size of the ScalarType
                   -> MemoryOrdering
@@ -581,7 +581,7 @@ instance Downcast (Instruction a) LP.Instr where
           trav (Lam t _ l)  =
             let (ts, va, k, r, fm, n) = trav l
             in  (downcast t : ts, va, k, r, fm, n)
-          trav (VarLams f') = 
+          trav (VarLams f') =
             let (ts, _, k, r, fm, n) = trav f'
             in  (ts, True, k, r, fm, n)
 

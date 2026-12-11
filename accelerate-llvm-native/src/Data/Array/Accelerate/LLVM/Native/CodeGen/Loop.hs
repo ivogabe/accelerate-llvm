@@ -502,7 +502,7 @@ workassistLoop counter workPerThread maxClaim threadIndex maxThreads size' doWor
       size16 <- A.fromIntegral TypeWord64 numType size''
       rangeSize <- A.fromIntegral TypeInt16 numType size16
       return (start, rangeSize)
-    
+
     packWorkRange :: Operands Word64 -> Operands Word64 -> CodeGen Native (Operands Word64)
     packWorkRange start size'' =
       A.shiftL TypeWord64 start (A.liftInt 16) >>= A.bor TypeWord64 size''
@@ -535,7 +535,7 @@ chunkCount :: ShapeR sh -> Operands sh -> Operands sh -> CodeGen Native (Operand
 chunkCount ShapeRz OP_Unit OP_Unit = return OP_Unit
 chunkCount (ShapeRsnoc shr) (OP_Pair sh sz) (OP_Pair chunkSh chunkSz) = do
   counts <- chunkCount shr sh chunkSh
-  
+
   -- Compute ceil(sz / chunkSz), as
   -- (sz + chunkSz - 1) `quot` chunkSz
   chunkszsub1 <- A.sub numType chunkSz $ A.liftInt 1

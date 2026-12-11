@@ -185,7 +185,7 @@ inbounds
     -> Operands sh
     -> IRExp arch e
 inbounds = readArrayIndex
-  
+
 
 
 -- Apply boundary conditions to the given index
