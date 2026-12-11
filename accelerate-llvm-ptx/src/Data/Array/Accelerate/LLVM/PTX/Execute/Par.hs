@@ -81,6 +81,7 @@ spawnPar spawned = do
   _ <- liftIO $ forkIO $ evalPTX target $ evalPar $ do
     spawnedStream <- Reader.asks ptxStream
     liftIO $ Event.after event spawnedStream
+    liftIO $ Event.destroy event
     spawned
   return ()
 
