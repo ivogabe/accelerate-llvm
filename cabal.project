@@ -2,6 +2,7 @@ packages:
   accelerate-llvm
   accelerate-llvm-native
   accelerate-llvm-ptx
+  accelerate-llvm-metal
 
 --------------------------------------------------------------------------------
 -- accelerate-tracy-*
