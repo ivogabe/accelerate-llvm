@@ -136,16 +136,17 @@ instance NFData' PTXKernelMetadata where
   rnf' (PTXKernelMetadata sz) = rnf sz
 
 instance IsKernel PTXKernel where
+  type KernelConfig    PTXKernel = PTX
   type KernelOperation PTXKernel = PTXOp
   type KernelMetadata  PTXKernel = PTXKernelMetadata
 
-  compileKernel (ExecClustered cluster) = CompactedKernel $ \env args ->
+  compileKernel target (ExecClustered cluster) = CompactedKernel $ \env args ->
     let
       (name, detail, brief) = generateKernelNameAndDescription operationName cluster
       fullName = name ++ "_" ++ show uid
       uid = hashCluster cluster args
     in
-      unsafePerformIO $ evalPTX defaultTarget $ do
+      unsafePerformIO $ evalPTX target $ do
         ptxCode <- codegen fullName env cluster args
 
         phaseInit   <- compilePhase uid 1 `mapM` ptxCodeInit   ptxCode
@@ -161,7 +162,7 @@ instance IsKernel PTXKernel where
           (ptxCodeKernelMemory ptxCode)
           detail
           brief
-  compileKernel (ExecSingle (PTXForeign name _ fun)) = FirstOrderKernel
+  compileKernel _ (ExecSingle (PTXForeign name _ fun)) = FirstOrderKernel
     $ PTXKernelForeign
     $ PTXForeignKernel name fun
 

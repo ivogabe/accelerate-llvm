@@ -51,25 +51,25 @@ module Data.Array.Accelerate.LLVM.PTX (
   Afunction, AfunctionR,
 
   -- * Synchronous execution
-  run, --runWith,
-  run1, --run1With,
-  runN, --runNWith,
+  run,  runWith,
+  run1, run1With,
+  runN, runNWith,
   -- stream, streamWith,
 
   -- * Asynchronous execution
   Async,
   wait, poll,
 
-  runAsync, --runAsyncWith,
-  run1Async, --run1AsyncWith,
-  runNAsync, --runNAsyncWith,
+  runAsync,  runAsyncWith,
+  run1Async, run1AsyncWith,
+  runNAsync, runNAsyncWith,
 
   {- -- * Ahead-of-time compilation
   runQ, runQWith,
   runQAsync, runQAsyncWith, -}
 
   -- * Execution targets
-  PTX, -- createTargetForDevice, createTargetFromContext,
+  PTX, createTargetForDevice, createTargetFromContext,
 
   -- * Controlling host-side allocation
   -- registerPinnedAllocatorWith,
@@ -82,14 +82,21 @@ import Data.Array.Accelerate.Backend
 import Data.Array.Accelerate.Trafo.Sharing
 import Data.Array.Accelerate.AST.Schedule.Uniform
 
+import Data.Array.Accelerate.LLVM.PTX.State
 import Data.Array.Accelerate.LLVM.PTX.Target
 import Data.Array.Accelerate.LLVM.PTX.Operation
 import Data.Array.Accelerate.LLVM.PTX.Kernel
 import Data.Array.Accelerate.LLVM.PTX.Execute ()
 
+-- Accelerate: LLVM backend for NVIDIA GPUs
+-- ----------------------------------------
+
 instance Backend PTX where
   type Schedule PTX = UniformScheduleFunRC
   type Kernel PTX = PTXKernel
+
+  defaultTarget = defaultTargetPTX
+  kernelCompileConfig = id
 
 -- Accelerate: LLVM backend for NVIDIA GPUs
 -- ----------------------------------------
@@ -110,6 +117,12 @@ instance Backend PTX where
 run :: Arrays a => Acc a -> a
 run = runAt @PTX
 
+-- | As 'run', but execute using the specified target rather than using the
+-- default, automatically selected device.
+--
+runWith :: Arrays a => PTX -> Acc a -> a
+runWith = runWithAt
+
 -- | As 'run', but run the computation asynchronously and return immediately
 -- without waiting for the result. The status of the computation can be queried
 -- using 'wait' and 'poll'.
@@ -120,15 +133,32 @@ run = runAt @PTX
 runAsync :: Arrays a => Acc a -> IO (Async a)
 runAsync = runAsyncAt @PTX
 
+-- | As 'runAsync', but execute using the specified target rather than using
+-- the default, automatically selected device.
+--
+runAsyncWith :: Arrays a => PTX -> Acc a -> IO (Async a)
+runAsyncWith = runAsyncWithAt
+
 -- | This is 'runN', specialised to an array program of one argument.
 --
 run1 :: (Arrays a, Arrays b) => (Acc a -> Acc b) -> a -> b
 run1 = run1At @PTX
 
+-- | As 'run1', but execute using the specified target rather than using the
+-- default, automatically selected device.
+--
+run1With :: (Arrays a, Arrays b) => PTX -> (Acc a -> Acc b) -> a -> b
+run1With = run1WithAt
+
 -- | As 'run1', but the computation is executed asynchronously.
 --
 run1Async :: (Arrays a, Arrays b) => (Acc a -> Acc b) -> a -> IO (Async b)
 run1Async = run1AsyncAt @PTX
+
+-- | As 'run1With', but execute asynchronously.
+--
+run1AsyncWith :: (Arrays a, Arrays b) => PTX -> (Acc a -> Acc b) -> a -> IO (Async b)
+run1AsyncWith = run1AsyncWithAt
 
 -- | Prepare and execute an embedded array program.
 --
@@ -180,284 +210,22 @@ run1Async = run1AsyncAt @PTX
 runN :: Afunction f => f -> AfunctionR f
 runN = runNAt @PTX
 
+-- | As 'runN', but execute using the specified target device.
+--
+runNWith :: forall f. Afunction f => PTX -> f -> AfunctionR f
+runNWith = runNWithAt
+
 -- | As 'runN', but execute asynchronously.
 --
 runNAsync :: Afunction f => f -> AfunctionAsyncR f
 runNAsync = runNAsyncAt @PTX
 
-{- import Data.Array.Accelerate.AST                                    ( PreOpenAfun(..), arraysR, liftALeftHandSide )
-import Data.Array.Accelerate.AST.LeftHandSide                       ( lhsToTupR )
-import Data.Array.Accelerate.Array.Buffer
-import Data.Array.Accelerate.Async                                  ( Async, asyncBound, wait, poll, cancel )
-import Data.Array.Accelerate.Error
-import Data.Array.Accelerate.Representation.Array                   ( liftArraysR )
-import Data.Array.Accelerate.Smart                                  ( Acc )
-import Data.Array.Accelerate.Sugar.Array                            ( Arrays, toArr, fromArr, ArraysR )
-import Data.Array.Accelerate.Trafo
--- import Data.Array.Accelerate.Trafo.Delayed
-import Data.Array.Accelerate.Trafo.Sharing                          ( Afunction(..), AfunctionRepr(..), afunctionRepr )
-import qualified Data.Array.Accelerate.Sugar.Array                  as Sugar
-
-import Data.Array.Accelerate.LLVM.PTX.Array.Data
-import Data.Array.Accelerate.LLVM.PTX.Compile
-import Data.Array.Accelerate.LLVM.PTX.Context
-import Data.Array.Accelerate.LLVM.PTX.Debug
-import Data.Array.Accelerate.LLVM.PTX.Embed
-import Data.Array.Accelerate.LLVM.PTX.Execute
-import Data.Array.Accelerate.LLVM.PTX.Execute.Async                 ( Par, evalPar, getArrays )
-import Data.Array.Accelerate.LLVM.PTX.Execute.Environment
-import Data.Array.Accelerate.LLVM.PTX.Link
-import Data.Array.Accelerate.LLVM.PTX.State
-import Data.Array.Accelerate.LLVM.PTX.Target
-
-import Foreign.CUDA.Driver                                          as CUDA ( CUDAException, mallocHostForeignPtr )
-
-import Control.Exception
-import Control.Monad.Trans
-import Data.Maybe
-import Formatting                                                   ( shown )
-import qualified Language.Haskell.TH                                as TH
-import System.IO.Unsafe
-
-
--- Accelerate: LLVM backend for NVIDIA GPUs
--- ----------------------------------------
-
--- | Compile and run a complete embedded array program.
---
--- This will execute using the first available CUDA device. If you wish to run
--- on a specific device, use 'runWith'.
---
--- The result is copied back to the host only once the arrays are demanded (or
--- the result is forced to normal form). For results consisting of multiple
--- components (a tuple of arrays or array of tuples) this applies per primitive
--- array. Evaluating the result of 'run' to WHNF will initiate the computation,
--- but does not copy the results back from the device.
---
--- /NOTE:/ it is recommended to use 'runN' or 'runQ' whenever possible.
---
-run :: Arrays a => Acc a -> a
-run a = unsafePerformIO (runIO a)
-
--- | As 'run', but execute using the specified target rather than using the
--- default, automatically selected device.
---
-runWith :: Arrays a => PTX -> Acc a -> a
-runWith target a = unsafePerformIO (runWithIO target a)
-
--- | As 'run', but run the computation asynchronously and return immediately
--- without waiting for the result. The status of the computation can be queried
--- using 'wait', 'poll', and 'cancel'.
---
--- This will run on the first available CUDA device. If you wish to run on
--- a specific device, use 'runAsyncWith'.
---
-runAsync :: Arrays a => Acc a -> IO (Async a)
-runAsync a = asyncBound (runIO a)
-
--- | As 'runWith', but execute asynchronously. Be sure not to destroy the context,
--- or attempt to attach it to a different host thread, before all outstanding
--- operations have completed.
---
-runAsyncWith :: Arrays a => PTX -> Acc a -> IO (Async a)
-runAsyncWith target a = asyncBound (runWithIO target a)
-
-
-runIO :: Arrays a => Acc a -> IO a
-runIO a = withPool defaultTargetPool (\target -> runWithIO target a)
-
-runWithIO :: forall a. Arrays a => PTX -> Acc a -> IO a
-runWithIO target a = execute
-  where
-    !acc    = convertAcc a
-    execute = do
-      dumpGraph acc
-      evalPTX target $ do
-        build <- phase Compile (compileAcc acc) >>= dumpStats
-        exec  <- phase Link    (linkAcc build)
-        res   <- phase Execute (evalPar (executeAcc exec >>= copyToHostLazy (Sugar.arraysR @a)))
-        return $ toArr res
-
-
--- | This is 'runN', specialised to an array program of one argument.
---
-run1 :: (Arrays a, Arrays b) => (Acc a -> Acc b) -> a -> b
-run1 = runN
-
--- | As 'run1', but execute using the specified target rather than using the
--- default, automatically selected device.
---
-run1With :: (Arrays a, Arrays b) => PTX -> (Acc a -> Acc b) -> a -> b
-run1With = runNWith
-
-
--- | Prepare and execute an embedded array program.
---
--- This function can be used to improve performance in cases where the array
--- program is constant between invocations, because it enables us to bypass
--- front-end conversion stages and move directly to the execution phase. If you
--- have a computation applied repeatedly to different input data, use this,
--- specifying any changing aspects of the computation via the input parameters.
--- If the function is only evaluated once, this is equivalent to 'run'.
---
--- In order to use 'runN' you must express your Accelerate program as a function
--- of array terms:
---
--- > f :: (Arrays a, Arrays b, ... Arrays c) => Acc a -> Acc b -> ... -> Acc c
---
--- This function then returns the compiled version of 'f':
---
--- > runN f :: (Arrays a, Arrays b, ... Arrays c) => a -> b -> ... -> c
---
--- At an example, rather than:
---
--- > step :: Acc (Vector a) -> Acc (Vector b)
--- > step = ...
--- >
--- > simulate :: Vector a -> Vector b
--- > simulate xs = run $ step (use xs)
---
--- Instead write:
---
--- > simulate = runN step
---
--- You can use the debugging options to check whether this is working
--- successfully. For example, running with the @-ddump-phases@ flag should show
--- that the compilation steps only happen once, not on the second and subsequent
--- invocations of 'simulate'. Note that this typically relies on GHC knowing
--- that it can lift out the function returned by 'runN' and reuse it.
---
--- As with 'run', the resulting array(s) are only copied back to the host once
--- they are actually demanded (forced to normal form). Thus, splitting a program
--- into multiple 'runN' steps does not imply transferring intermediate
--- computations back and forth between host and device. However note that
--- Accelerate is not able to optimise (fuse) across separate 'runN' invocations.
---
--- See the programs in the 'accelerate-examples' package for examples.
---
--- See also 'runQ', which compiles the Accelerate program at _Haskell_ compile
--- time, thus eliminating the runtime overhead altogether.
---
-runN :: forall f. Afunction f => f -> AfunctionR f
-runN f = exec
-  where
-    !acc  = convertAfun f
-    !exec = unsafeWithPool defaultTargetPool
-          $ \target -> fromJust (lookup (ptxContext target) afun)
-
-    -- Lazily cache the compiled function linked for each execution context.
-    -- This includes specialisation for different compute capabilities and
-    -- device-side memory management.
-    --
-    -- Perhaps this implicit version of 'runN' is not a good idea then, because
-    -- we might need to migrate data between devices between iterations
-    -- depending on which GPU gets scheduled.
-    --
-    !afun = flip map (unmanaged defaultTargetPool)
-          $ \target -> (ptxContext target, runNWith' @f target acc)
-
-
--- | As 'runN', but execute using the specified target device.
---
-runNWith :: forall f. Afunction f => PTX -> f -> AfunctionR f
-runNWith target f = exec
-  where
-    !acc  = convertAfun f
-    !exec = runNWith' @f target acc
-
-runNWith' :: forall f. Afunction f => PTX -> DelayedAfun (ArraysFunctionR f) -> AfunctionR f
-runNWith' target acc = go (afunctionRepr @f) afun (return Empty)
-  where
-    !afun = unsafePerformIO $ do
-              dumpGraph acc
-              evalPTX target $ do
-                build <- phase Compile (compileAfun acc) >>= dumpStats
-                link  <- phase Link    (linkAfun build)
-                return link
-
-    go :: forall aenv t r trepr.
-          AfunctionRepr t r trepr
-       -> ExecOpenAfun PTX aenv trepr
-       -> Par PTX (Val aenv)
-       -> r
-    go (AfunctionReprLam repr) (Alam lhs l) k = \ !arrs ->
-      let k' = do aenv <- k
-                  a    <- useRemoteAsync (lhsToTupR lhs) $ fromArr arrs
-                  return (aenv `push` (lhs, a))
-      in go repr l k'
-    go AfunctionReprBody (Abody b) k = unsafePerformIO . phase Execute . evalPTX target . evalPar $ do
-      aenv <- k
-      fut  <- executeOpenAcc b aenv
-      toArr <$> copyToHostLazy (Sugar.arraysR @r) fut
-    go _ _ _ = error "But that's not right, oh, no, what's the story?"
-
-
--- | As 'run1', but the computation is executed asynchronously.
---
-run1Async :: (Arrays a, Arrays b) => (Acc a -> Acc b) -> a -> IO (Async b)
-run1Async = runNAsync
-
--- | As 'run1With', but execute asynchronously.
---
-run1AsyncWith :: (Arrays a, Arrays b) => PTX -> (Acc a -> Acc b) -> a -> IO (Async b)
-run1AsyncWith = runNAsyncWith
-
-
--- | As 'runN', but execute asynchronously.
---
-runNAsync :: (Afunction f, RunAsync r, ArraysFunctionR f ~ RunAsyncR r) => f -> r
-runNAsync f = exec
-  where
-    !acc  = convertAfun f
-    !exec = unsafeWithPool defaultTargetPool
-          $ \target -> fromJust (lookup (ptxContext target) afun)
-
-    !afun = flip map (unmanaged defaultTargetPool)
-          $ \target -> (ptxContext target, runNAsyncWith' target acc)
-
-
 -- | As 'runNWith', but execute asynchronously.
 --
-runNAsyncWith :: (Afunction f, RunAsync r, ArraysFunctionR f ~ RunAsyncR r) => PTX -> f -> r
-runNAsyncWith target f = exec
-  where
-    !acc  = convertAfun f
-    !exec = runNAsyncWith' target acc
+runNAsyncWith :: Afunction f => PTX -> f -> AfunctionAsyncR f
+runNAsyncWith = runNAsyncWithAt
 
-runNAsyncWith' :: RunAsync f => PTX -> DelayedAfun (RunAsyncR f) -> f
-runNAsyncWith' target acc = exec
-  where
-    !afun = unsafePerformIO $ do
-              dumpGraph acc
-              evalPTX target $ do
-                build <- phase Compile (compileAfun acc) >>= dumpStats
-                link  <- phase Link    (linkAfun build)
-                return link
-    !exec = runAsync' target afun (return Empty)
-
-class RunAsync f where
-  type RunAsyncR f
-  runAsync' :: PTX -> ExecOpenAfun PTX aenv (RunAsyncR f) -> Par PTX (Val aenv) -> f
-
-instance (Arrays a, RunAsync b) => RunAsync (a -> b) where
-  type RunAsyncR (a -> b) = ArraysR a -> RunAsyncR b
-  runAsync' _      Abody{}  _ _     = error "runAsync: function oversaturated"
-  runAsync' target (Alam lhs l) k !arrs =
-    let k' = do aenv  <- k
-                a     <- useRemoteAsync (Sugar.arraysR @a) $ fromArr arrs
-                return (aenv `push` (lhs, a))
-    in runAsync' target l k'
-
-instance Arrays b => RunAsync (IO (Async b)) where
-  type RunAsyncR (IO (Async b)) = ArraysR b
-  runAsync' _      Alam{}    _ = error "runAsync: function not fully applied"
-  runAsync' target (Abody b) k = asyncBound . phase Execute . evalPTX target . evalPar $ do
-    aenv <- k
-    ans  <- executeOpenAcc b aenv
-    arrs <- getArrays (arraysR b) ans
-    return $ toArr arrs
-
-
+{-
 -- | Stream a lazily read list of input arrays through the given program,
 -- collecting results as we go.
 --

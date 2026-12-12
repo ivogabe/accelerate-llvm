@@ -15,7 +15,7 @@ module Data.Array.Accelerate.LLVM.PTX.State (
 
   Pool(..),
   withPool, unsafeWithPool,
-  defaultTarget,
+  defaultTargetPTX,
   defaultTargetPool,
 
 ) where
@@ -135,9 +135,9 @@ unsafeWithPool p = Pool.unsafeWith (managed p)
 
 -- | Select a device from the default pool.
 --
-{-# NOINLINE defaultTarget #-}
-defaultTarget :: PTX
-defaultTarget = case unmanaged defaultTargetPool of
+{-# NOINLINE defaultTargetPTX #-}
+defaultTargetPTX :: PTX
+defaultTargetPTX = case unmanaged defaultTargetPool of
                   ptx : _ -> ptx
                   _ -> error "impossible"  -- ensured by defaultTargetPool
 

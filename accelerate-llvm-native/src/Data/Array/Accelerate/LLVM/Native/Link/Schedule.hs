@@ -73,7 +73,7 @@ data NativeProgram = NativeProgram
   !Int -- The offset of the data in the program structure.
 
 linkSchedule :: UID -> UniformScheduleFun NativeKernel () t -> NativeProgram
-linkSchedule uid schedule = unsafePerformIO $ evalLLVM defaultTarget $ linkSchedule' uid schedule
+linkSchedule uid schedule = unsafePerformIO $ evalLLVM defaultTargetNative $ linkSchedule' uid schedule
 
 linkSchedule' :: UID -> UniformScheduleFun NativeKernel () t -> LLVM Native NativeProgram
 linkSchedule' uid schedule

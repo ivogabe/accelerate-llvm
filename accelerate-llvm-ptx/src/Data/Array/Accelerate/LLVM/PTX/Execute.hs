@@ -68,18 +68,18 @@ import Control.Concurrent.MVar
 import Data.Maybe                                                   ( fromMaybe )
 import qualified Data.Text                                          as Text
 
-instance Execute UniformScheduleFunRC PTXKernel where
-  data Linked UniformScheduleFunRC PTXKernel t = PTXLinked (UniformScheduleFunRC PTXKernel () t)
+instance Execute PTX UniformScheduleFunRC PTXKernel where
+  data Linked PTX UniformScheduleFunRC PTXKernel t = PTXLinked (UniformScheduleFunRC PTXKernel () t)
 
-  linkAfunSchedule = PTXLinked
+  linkAfunSchedule _ = PTXLinked
 
-  executeAfunSchedule _ (PTXLinked f) = executeFun f
+  executeAfunSchedule target _ (PTXLinked f) = executeFun target f
 
-executeFun :: UniformScheduleFunRC PTXKernel () f -> IOFun f
-executeFun (Sbody _) = return ()
-executeFun (Slam lhs1 (Slam lhs2 f)) = \a -> \b ->
-  executeFun (Slam (LeftHandSidePair lhs1 lhs2) f) (a, b)
-executeFun (Slam lhs (Sbody body)) = \arguments -> evalPTX defaultTarget $ evalPar $ do
+executeFun :: PTX -> UniformScheduleFunRC PTXKernel () f -> IOFun f
+executeFun _ (Sbody _) = return ()
+executeFun target (Slam lhs1 (Slam lhs2 f)) = \a -> \b ->
+  executeFun target (Slam (LeftHandSidePair lhs1 lhs2) f) (a, b)
+executeFun target (Slam lhs (Sbody body)) = \arguments -> evalPTX target $ evalPar $ do
   arguments' <- baseToValues (lhsToTupR lhs) arguments
   env <- executeBind Empty lhs arguments'
   execute env body

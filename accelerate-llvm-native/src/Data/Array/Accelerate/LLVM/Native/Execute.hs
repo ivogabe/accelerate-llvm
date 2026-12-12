@@ -25,6 +25,7 @@ import Data.Array.Accelerate.Array.Buffer
 import Data.Array.Accelerate.Analysis.Hash.Schedule.Uniform
 import Data.Array.Accelerate.Error
 import Data.Array.Accelerate.Lifetime
+import Data.Array.Accelerate.LLVM.Native.Target
 import Data.Array.Accelerate.LLVM.Native.Kernel
 import Data.Array.Accelerate.LLVM.Native.Link.Schedule
 
@@ -41,14 +42,14 @@ import System.IO.Unsafe ( unsafePerformIO )
 import LLVM.AST.Type.Representation
 import System.Environment
 
-instance Execute UniformScheduleFun NativeKernel where
-  data Linked UniformScheduleFun NativeKernel t = NativeLinked !(NativeProgram) !(UniformScheduleFun NativeKernel () t)
+instance Execute Native UniformScheduleFun NativeKernel where
+  data Linked Native UniformScheduleFun NativeKernel t = NativeLinked !(NativeProgram) !(UniformScheduleFun NativeKernel () t)
 
-  linkAfunSchedule schedule =
+  linkAfunSchedule _ schedule =
     NativeLinked
       (linkSchedule (hashUniformScheduleFun schedule) schedule)
       schedule
-  executeAfunSchedule _ (NativeLinked (NativeProgram fun size' lifetimes imports offset) schedule)
+  executeAfunSchedule _ _ (NativeLinked (NativeProgram fun size' lifetimes imports offset) schedule)
     | not rtsSupportsBoundThreads = error
       $ "\nCannot run Accelerate programs without GHC's multi-threaded runtime\n\n"
       ++ "In your .cabal file, add -threaded to ghc-options in the section of your executable:\n"

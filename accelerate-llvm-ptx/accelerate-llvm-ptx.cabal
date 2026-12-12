@@ -85,7 +85,6 @@ Library
     Data.Array.Accelerate.LLVM.PTX.Execute.Par
     Data.Array.Accelerate.LLVM.PTX.Execute.Environment
     Data.Array.Accelerate.LLVM.PTX.Execute.Event
-    -- Data.Array.Accelerate.LLVM.PTX.Execute.Marshal
     Data.Array.Accelerate.LLVM.PTX.Execute.Stream
     Data.Array.Accelerate.LLVM.PTX.Execute.Stream.Reservoir
 

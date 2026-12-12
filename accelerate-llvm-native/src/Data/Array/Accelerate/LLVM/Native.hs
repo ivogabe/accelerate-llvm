@@ -17,8 +17,7 @@
 -- environment variable 'ACCELERATE_LLVM_NATIVE_THREADS=N', in which case 'N'
 -- threads will be used.
 --
--- Programs must be compiled with '-threaded', otherwise you will get a "Blocked
--- indefinitely on MVar" error.
+-- Programs must be compiled with '-threaded'.
 --
 
 module Data.Array.Accelerate.LLVM.Native (
@@ -26,18 +25,18 @@ module Data.Array.Accelerate.LLVM.Native (
   Afunction, AfunctionR,
 
   -- * Synchronous execution
-  run, -- runWith,
-  run1, -- run1With,
-  runN, -- runNWith,
+  run,  runWith,
+  run1, run1With,
+  runN, runNWith,
   -- stream, streamWith,
 
   -- * Asynchronous execution
   Async,
   wait, poll,
 
-  runAsync, -- runAsyncWith,
-  run1Async, -- run1AsyncWith,
-  runNAsync, -- runNAsyncWith,
+  runAsync,  runAsyncWith,
+  run1Async, run1AsyncWith,
+  runNAsync, runNAsyncWith,
 
   {- -- * Ahead-of-time compilation
   runQ, runQWith,
@@ -56,6 +55,7 @@ import Data.Array.Accelerate.Trafo.Sharing
 import Data.Array.Accelerate.Trafo.Schedule.Uniform ()
 import Data.Array.Accelerate.AST.Schedule.Uniform
 import Data.Array.Accelerate.Pretty.Schedule.Uniform ()
+import Data.Array.Accelerate.LLVM.Native.State
 import Data.Array.Accelerate.LLVM.Native.Target
 import Data.Array.Accelerate.LLVM.Native.Kernel
 import Data.Array.Accelerate.LLVM.Native.Execute ()
@@ -63,6 +63,9 @@ import Data.Array.Accelerate.LLVM.Native.Execute ()
 instance Backend Native where
   type Schedule Native = UniformScheduleFun
   type Kernel   Native = NativeKernel
+
+  defaultTarget = defaultTargetNative
+  kernelCompileConfig = id
 
 {-
 import Data.Array.Accelerate.AST                                    ( PreOpenAfun(..), arraysR, liftALeftHandSide )
@@ -106,10 +109,8 @@ run = runAt @Native
 
 -- | As 'run', but execute using the specified target (thread gang).
 --
--- runWith :: (Arrays a, HasCallStack) => Native -> Acc a -> a
--- runWith target a
---   = withFrozenCallStack
---   $ unsafePerformIO (runWithIO target a)
+runWith :: Arrays a => Native -> Acc a -> a
+runWith = runWithAt
 
 -- | As 'run', but allow the computation to run asynchronously and return
 -- immediately without waiting for the result. The status of the computation can
@@ -120,23 +121,8 @@ runAsync = runAsyncAt @Native
 
 -- | As 'runAsync', but execute using the specified target (thread gang).
 --
--- runAsyncWith :: (Arrays a, HasCallStack) => Native -> Acc a -> IO (Async a)
--- runAsyncWith target a
---   = withFrozenCallStack
---   $ async (runWithIO target a)
-
--- runWithIO :: (Arrays a, HasCallStack) => Native -> Acc a -> IO a
--- runWithIO target a = execute
---   where
---     !acc    = convertAcc a
---     execute = do
---       dumpGraph acc
---       evalNative target $ do
---         build <- phase Compile elapsedS (compileAcc acc) >>= dumpStats
---         exec  <- phase Link    elapsedS (linkAcc build)
---         res   <- phase Execute elapsedP (evalPar (executeAcc exec >>= getArrays (arraysR exec)))
---         return $ toArr res
-
+runAsyncWith :: Arrays a => Native -> Acc a -> IO (Async a)
+runAsyncWith = runAsyncWithAt
 
 -- | This is 'runN', specialised to an array program of one argument.
 --
@@ -145,8 +131,8 @@ run1 = run1At @Native
 
 -- | As 'run1', but execute using the specified target (thread gang).
 --
--- run1With :: (Arrays a, Arrays b, HasCallStack) => Native -> (Acc a -> Acc b) -> a -> b
--- run1With = withFrozenCallStack $ runNWith
+run1With :: (Arrays a, Arrays b) => Native -> (Acc a -> Acc b) -> a -> b
+run1With = run1WithAt
 
 
 -- | Prepare and execute an embedded array program.
@@ -195,89 +181,32 @@ runN = runNAt @Native
 
 -- | As 'runN', but execute using the specified target (thread gang).
 --
--- runNWith :: forall f. (Afunction f, HasCallStack) => Native -> f -> AfunctionR f
--- runNWith target f
---   = withFrozenCallStack
---   $ go (afunctionRepr @f) afun (return Empty)
---   where
---     !acc  = convertAfun f
---     !afun = unsafePerformIO $ do
---               dumpGraph acc
---               evalNative target $ do
---                 build <- phase Compile elapsedS (compileAfun acc) >>= dumpStats
---                 link  <- phase Link    elapsedS (linkAfun build)
---                 return link
-
---     go :: AfunctionRepr t (AfunctionR t) (ArraysFunctionR t)
---        -> ExecOpenAfun Native aenv (ArraysFunctionR t)
---        -> Par Native (Val aenv)
---        -> AfunctionR t
---     go (AfunctionReprLam repr) (Alam lhs l) k = \(arrs :: a) ->
---       let k' = do aenv  <- k
---                   a     <- useRemoteAsync (Sugar.arraysR @a) $ fromArr arrs
---                   return (aenv `push` (lhs, a))
---       in go repr l k'
---     go AfunctionReprBody (Abody b) k = unsafePerformIO . phase Execute elapsedP . evalNative target . evalPar $ do
---       aenv <- k
---       res  <- executeOpenAcc b aenv
---       arrs <- getArrays (arraysR b) res
---       return $ toArr arrs
---     go _ _ _ = error "The moon is hanging upside down"
+runNWith :: forall f. Afunction f => Native -> f -> AfunctionR f
+runNWith = runNWithAt
 
 
 -- | As 'run1', but execute asynchronously.
 --
 run1Async :: (Arrays a, Arrays b) => (Acc a -> Acc b) -> a -> IO (Async b)
 run1Async = run1AsyncAt @Native
-{-
+
 -- | As 'run1Async', but execute using the specified target (thread gang).
 --
-run1AsyncWith :: (Arrays a, Arrays b, HasCallStack) => Native -> (Acc a -> Acc b) -> a -> IO (Async b)
-run1AsyncWith = withFrozenCallStack runNAsyncWith
--}
+run1AsyncWith :: (Arrays a, Arrays b) => Native -> (Acc a -> Acc b) -> a -> IO (Async b)
+run1AsyncWith = run1AsyncWithAt
+
 
 -- | As 'runN', but execute asynchronously.
 --
 runNAsync :: Afunction f => f -> AfunctionAsyncR f
 runNAsync = runNAsyncAt @Native
-{-
+
 -- | As 'runNWith', but execute asynchronously.
 --
-runNAsyncWith :: (Afunction f, RunAsync r, ArraysFunctionR f ~ RunAsyncR r, HasCallStack) => Native -> f -> r
-runNAsyncWith target f = withFrozenCallStack exec
-  where
-    !acc  = convertAfun f
-    !afun = unsafePerformIO $ do
-              dumpGraph acc
-              evalNative target $ do
-                build <- phase Compile elapsedS (compileAfun acc) >>= dumpStats
-                link  <- phase Link    elapsedS (linkAfun build)
-                return link
-    !exec = runAsync' target afun (return Empty)
+runNAsyncWith :: Afunction f => Native -> f -> AfunctionAsyncR f
+runNAsyncWith = runNAsyncWithAt
 
-class RunAsync f where
-  type RunAsyncR f
-  runAsync' :: Native -> ExecOpenAfun Native aenv (RunAsyncR f) -> Par Native (Val aenv) -> f
-
-instance (Arrays a, RunAsync b) => RunAsync (a -> b) where
-  type RunAsyncR (a -> b) = ArraysR a -> RunAsyncR b
-  runAsync' _      Abody{}  _ _    = error "runAsync: function oversaturated"
-  runAsync' target (Alam lhs l) k arrs =
-    let k' = do aenv  <- k
-                a     <- useRemoteAsync (Sugar.arraysR @a) $ fromArr arrs
-                return (aenv `push` (lhs, a))
-    in runAsync' target l k'
-
-instance Arrays b => RunAsync (IO (Async b)) where
-  type RunAsyncR  (IO (Async b)) = ArraysR b
-  runAsync' _      Alam{}    _ = error "runAsync: function not fully applied"
-  runAsync' target (Abody b) k = async . phase Execute elapsedP . evalNative target . evalPar $ do
-    aenv  <- k
-    ans   <- executeOpenAcc b aenv
-    arrs  <- getArrays (arraysR b) ans
-    return $ toArr arrs
-
-
+{-
 -- | Stream a lazily read list of input arrays through the given program,
 -- collecting results as we go.
 --

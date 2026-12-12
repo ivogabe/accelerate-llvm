@@ -31,6 +31,7 @@ import Data.Array.Accelerate.Pretty.Schedule
 
 import Data.Array.Accelerate.LLVM.State
 import Data.Array.Accelerate.LLVM.Native.State
+import Data.Array.Accelerate.LLVM.Native.Target
 import Data.Array.Accelerate.LLVM.Native.Operation
 import Data.Array.Accelerate.LLVM.Native.Compile.Cache
 import Data.Array.Accelerate.LLVM.Native.CodeGen
@@ -89,7 +90,7 @@ linkNativeKernelObject :: NativeKernelObject env -> Lifetime (FunPtr (KernelType
 linkNativeKernelObject (NativeKernelObjectFgn funPtr _) =
     unsafePerformIO (newLifetime funPtr)
 linkNativeKernelObject (NativeKernelObject obj) =
-    unsafePerformIO $ evalLLVM defaultTarget $ link obj
+    unsafePerformIO $ evalLLVM defaultTargetNative $ link obj
 
 thLinkNativeKernelObject :: forall env. NativeKernelObject env -> CodeQ (FunPtr (KernelType env))
 thLinkNativeKernelObject (NativeKernelObjectFgn _ codeFunPtr) = codeFunPtr
@@ -111,20 +112,21 @@ thLinkNativeKernelObject (NativeKernelObject obj) = TH.joinCode $ do
     -- return $ codeFunPtr
 
 instance IsKernel NativeKernel where
+  type KernelConfig    NativeKernel = Native
   type KernelOperation NativeKernel = NativeOp
   type KernelMetadata  NativeKernel = NativeKernelMetadata
 
-  compileKernel (ExecClustered cluster) = CompactedKernel $ \env args ->
+  compileKernel target (ExecClustered cluster) = CompactedKernel $ \env args ->
     let
       (name, detail, brief) = generateKernelNameAndDescription operationName cluster
       fullName = name ++ "-" ++ show uid
       uid = hashCluster cluster args
     in
-      unsafePerformIO $ evalLLVM defaultTarget $ do
+      unsafePerformIO $ evalLLVM target $ do
         (sz, module') <- codegen fullName env cluster args
         !obj <- compile uid (fromString $ fullName) module'
         return $ NativeKernel (NativeKernelObject obj) (fromString $ fullName) uid sz detail brief
-  compileKernel (ExecSingle op@(NForeign name _ kernelMem !funPtr !codeFunPtr)) = FirstOrderKernel $ NativeKernel
+  compileKernel _ (ExecSingle op@(NForeign name _ kernelMem !funPtr !codeFunPtr)) = FirstOrderKernel $ NativeKernel
       (NativeKernelObjectFgn funPtr codeFunPtr)
       (fromString $ fullName)
       uid

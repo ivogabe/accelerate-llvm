@@ -12,7 +12,7 @@
 module Data.Array.Accelerate.LLVM.Native.State (
 
   evalNative,
-  createTarget, defaultTarget,
+  createTarget, defaultTargetNative,
 
 ) where
 
@@ -21,17 +21,11 @@ import Data.Array.Accelerate.Debug.Internal
 import Data.Array.Accelerate.LLVM.State
 import Data.Array.Accelerate.LLVM.Native.Target
 import qualified Data.Array.Accelerate.LLVM.Native.Link.Cache       as LC
-import qualified Data.Array.Accelerate.LLVM.Native.Debug            as Debug
 
 import Data.Char
-import Data.Maybe
-import Formatting
 import Language.Haskell.TH
-import System.Environment
 import System.IO.Unsafe
-import Text.Read
 
-import GHC.Conc
 import GHC.Ptr
 
 
@@ -55,12 +49,11 @@ evalNative target acc = do
 -- | Create a Native execution target by spawning a worker thread on each of the
 -- given capabilities.
 --
+{-# DEPRECATED createTarget "Accelerate-llvm-native no longer supports multiple groups of worker threads. Instead, all programs will run on the same worker threads. Replace createTarget by defaultTarget." #-}
 createTarget
     :: [Int]              -- ^ CPUs to launch worker threads on
     -> IO Native
-createTarget _cpus = do
-  linker  <- LC.new
-  return  $! Native linker
+createTarget _cpus = return defaultTargetNative
 
 {--
 -- | The strategy for balancing work amongst the available worker threads.
@@ -122,25 +115,11 @@ balancedParIO retries gang =
 -- scheduler is able to execute operations from multiple sources concurrently,
 -- so multiple gangs should not be necessary.
 --
-{-# NOINLINE defaultTarget #-}
-defaultTarget :: Native
-defaultTarget = unsafePerformIO $ do
-  nproc <- getNumProcessors
-  ncaps <- getNumCapabilities
-  menv  <- (readMaybe =<<) <$> lookupEnv "ACCELERATE_LLVM_NATIVE_THREADS"
-
-  let nthreads = fromMaybe nproc menv
-
-  -- Update the number of capabilities, but never set it lower than it already
-  -- is. This target will spawn a worker on each processor (as returned by
-  -- 'getNumProcessors', which includes SMT (hyperthreading) cores), but the
-  -- user may have requested more capabilities than this to handle, for example,
-  -- concurrent output.
-  --
-  setNumCapabilities (max ncaps nthreads)
-
-  Debug.traceM Debug.dump_gc ("gc: initialise native target with " % int % " worker threads") nthreads
-  createTarget [0 .. nthreads-1]
+{-# NOINLINE defaultTargetNative #-}
+defaultTargetNative :: Native
+defaultTargetNative = unsafePerformIO $ do
+  linker  <- LC.new
+  return  $! Native linker
 
 
 {--
