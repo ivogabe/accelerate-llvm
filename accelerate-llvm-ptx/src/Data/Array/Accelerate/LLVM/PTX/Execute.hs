@@ -188,7 +188,7 @@ executeEffect env = \case
         if kernelMemorySize kernel == 0 then
           return CUDA.nullDevPtr
         else do
-          liftIO $ CUDA.mallocArray (kernelMemorySize kernel) :: Par (CUDA.DevicePtr Word8)
+          liftIO $ CUDA.mallocArrayAsync (kernelMemorySize kernel) stream :: Par (CUDA.DevicePtr Word8)
 
       let (intArgs, args') = kernelArgs env args
       let intArgs' = reverse intArgs
@@ -223,8 +223,7 @@ executeEffect env = \case
       cleanUpTouchLifetime $ kernelPhaseLinked $ kernelMain kernel
 
       when (kernelMemoryPtr /= CUDA.nullDevPtr) $ do
-        -- TODO: Change to cudaFreeAsync, instead of using cleanUpIO
-        cleanUpIO $ CUDA.free kernelMemoryPtr
+        liftIO $ CUDA.freeAsync kernelMemoryPtr stream
 
       liftPar (asks ptxLocks) >>= cleanUpTouchLifetime
     PTXKernelForeign (PTXForeignKernel _ fun) -> do
