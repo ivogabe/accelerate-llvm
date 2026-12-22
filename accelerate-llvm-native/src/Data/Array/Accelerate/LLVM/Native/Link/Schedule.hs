@@ -1955,34 +1955,40 @@ putArrayDescriptor structVars localVars (ArrayDescriptor (ArrayR shr _) sh buffe
       return (localVars''', sz, sizes ++ [ir scalarTypeInt value])
     computeSize _ _ _ _ _ = internalError "Pair impossible"
 
-    printAtIndex :: forall x. TupR (Var GroundR env) x -> Operands Int -> CodeGen Native ()
-    printAtIndex b index = case b of
-      TupRunit -> return ()
+    printAtIndex :: forall x. Bool -> GroundVars env x -> Operands Int -> CodeGen Native ()
+    printAtIndex inParens b index
+      | Just tuple <- extractTuple b = do
+        unless inParens $ printString "("
+        printString ("T" ++ show (length tuple))
+        forM_ (reverse tuple) $ \(Exists vars) -> do
+          printString " "
+          printAtIndex False vars index
+        unless inParens $ printString ")"
+      | otherwise = printPairs b index
+
+    printPairs :: forall x. GroundVars env x -> Operands Int -> CodeGen Native ()
+    printPairs b index = case b of
+      TupRunit -> printString "()"
       TupRsingle (Var tp idx)
         | GroundRbuffer t <- tp -> do
-            (_, ptr) <- getValue structVars localVars tp idx
-            ptr' <- instr' $ GetElementPtr $ GEP1 ptr $ op scalarTypeInt index
-            value <- load NonVolatile t ptr' Nothing
-            printValue t value
-            return ()
-        | otherwise -> return ()
+          (_, ptr) <- getValue structVars localVars tp idx
+          ptr' <- instr' $ GetElementPtr $ GEP1 ptr $ op scalarTypeInt index
+          value <- load NonVolatile t ptr' Nothing
+          printValue t value
+          return ()
+        | otherwise -> internalError "Expected buffer variable"
       TupRpair l r -> do
         printString "("
-        printTupleContents l index
-        printString ","
-        printAtIndex r index
+        printPairs l index
+        printString ", "
+        printAtIndex True r index
         printString ")"
         return ()
 
-    printTupleContents :: forall x. TupR (Var GroundR env) x -> Operands Int -> CodeGen Native ()
-    printTupleContents b index = case b of
-      TupRunit -> return ()
-      TupRsingle _ -> printAtIndex b index
-      TupRpair TupRunit r -> printAtIndex r index
-      TupRpair l r -> do
-        printTupleContents l index
-        printString ","
-        printAtIndex r index
+    extractTuple :: GroundVars env x -> Maybe [Exists (GroundVars env)]
+    extractTuple TupRunit = Just []
+    extractTuple (TupRpair vs v) = (Exists v :) <$> extractTuple vs
+    extractTuple _ = Nothing
 
   (_, sz, sizes) <- computeSize structVars localVars shr sh (A.liftInt 1)
 
@@ -1991,7 +1997,7 @@ putArrayDescriptor structVars localVars (ArrayDescriptor (ArrayR shr _) sh buffe
   case shr of
     ShapeRz -> do
       printString "["
-      printAtIndex buffer $ A.liftInt 0
+      printAtIndex True buffer $ A.liftInt 0
       printString "]\n"
     ShapeRsnoc ShapeRz -> do
       printString "(Z :. "
@@ -2001,10 +2007,10 @@ putArrayDescriptor structVars localVars (ArrayDescriptor (ArrayR shr _) sh buffe
       printString ") ["
 
       A.when (A.neq singleType sz (A.liftInt 0)) $ do
-        printAtIndex buffer $ A.liftInt 0 -- Peel first iteration out of the loop
+        printAtIndex True buffer $ A.liftInt 0 -- Peel first iteration out of the loop
         imapFromStepTo [] (A.liftInt 1) (A.liftInt 1) sz $ \i -> do
           printString ","
-          printAtIndex buffer i
+          printAtIndex True buffer i
       printString $ "]\n"
     _ -> do
       printString "(Z"
@@ -2014,14 +2020,14 @@ putArrayDescriptor structVars localVars (ArrayDescriptor (ArrayR shr _) sh buffe
       printString ")\n   ["
 
       A.when (A.neq singleType sz (A.liftInt 0)) $ do
-        printAtIndex buffer $ A.liftInt 0
+        printAtIndex True buffer $ A.liftInt 0
         imapFromStepTo [] (A.liftInt 1) (A.liftInt 1) sz $ \i -> do
           printString ","
           modI <- A.rem integralType i (last sizes)
           A.when (A.eq (NumSingleType (IntegralNumType TypeInt)) modI (A.liftInt 0)) (printString "\n   ")
           printString " "
 
-          printAtIndex buffer i
+          printAtIndex True buffer i
 
       printString $ "]\n"
 
