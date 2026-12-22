@@ -31,7 +31,7 @@ import Data.Array.Accelerate.Lifetime
 import Data.Array.Accelerate.Representation.Shape
 import Data.Array.Accelerate.Representation.Type
 import Data.Array.Accelerate.Type
-import Data.Array.Accelerate.Interpreter                            ( evalExp, EvalArrayInstr(..) )
+import Data.Array.Accelerate.Interpreter                            ( evalExp, EvalArrayInstr(..), evalAtrace )
 
 --import Data.Array.Accelerate.LLVM.State
 
@@ -268,7 +268,11 @@ executeEffect env = \case
   Aassert msg cond -> do
     result <- evalExp cond $ evalArrayInstr env
     unless (result == 1) $ errorWithoutStackTrace $ "\n*** Assertion failed: " ++ Text.unpack msg
-  Atrace{} -> internalError "TODO: Support Atrace in PTX"
+  Atrace msg descs -> evalAtrace msg descs $ \var -> case prj' (varIdx var) env of
+    ValueScalar _ value -> return value
+    ValueBuffer buffer
+      | GroundRbuffer tp <- varType var -> copyToHost tp buffer
+    _ -> internalError "Impossible ground value"
 
 size' :: ShapeR sh -> Distribute Value sh -> Int
 size' ShapeRz _ = 1

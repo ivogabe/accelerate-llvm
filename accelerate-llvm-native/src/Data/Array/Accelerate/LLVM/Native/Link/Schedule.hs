@@ -13,6 +13,7 @@ import qualified Data.Array.Accelerate.AST.IdxSet as IdxSet
 import Data.Array.Accelerate.AST.LeftHandSide
 import Data.Array.Accelerate.AST.Schedule.Uniform hiding (Select)
 import Data.Array.Accelerate.AST.Kernel
+import Data.Array.Accelerate.Representation.Array
 import Data.Array.Accelerate.Representation.Elt
 import Data.Array.Accelerate.Representation.Type
 import Data.Array.Accelerate.Representation.Shape
@@ -1942,7 +1943,7 @@ putArrayDescriptors :: StructVars env -> LocalVars env -> ArrayDescriptors env t
 putArrayDescriptors structVars localVars = foldMapMTupR (putArrayDescriptor structVars localVars)
 
 putArrayDescriptor :: forall env t. StructVars env -> LocalVars env -> ArrayDescriptor env t -> CodeGen Native ()
-putArrayDescriptor structVars localVars (ArrayDescriptor shr sh buffer) = do
+putArrayDescriptor structVars localVars (ArrayDescriptor (ArrayR shr _) sh buffer) = do
   let
     computeSize :: StructVars env -> LocalVars env -> ShapeR sh -> GroundVars env sh -> Operands Int -> CodeGen Native (LocalVars env, Operands Int, [Operands Int])
     computeSize _ localVars' ShapeRz _ accum = return (localVars', accum, [])
@@ -1996,7 +1997,7 @@ putArrayDescriptor structVars localVars (ArrayDescriptor shr sh buffer) = do
       printString "(Z :. "
       putInt $ case sizes of
         s:_ -> s
-        []  -> error "TODO WALL: NON-EXHAUSTIVE PATTERN MATCH"
+        []  -> internalError "Expected one-dimensional size"
       printString ") ["
 
       A.when (A.neq singleType sz (A.liftInt 0)) $ do
