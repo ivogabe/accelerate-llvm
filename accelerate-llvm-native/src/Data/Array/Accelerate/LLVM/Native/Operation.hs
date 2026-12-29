@@ -24,6 +24,7 @@ import Data.Array.Accelerate.AST.Kernel
 import Data.Array.Accelerate.Analysis.Hash.Exp
 import Data.Array.Accelerate.Analysis.Hash.Operation
 import Data.Array.Accelerate.Backend
+import Data.Array.Accelerate.Trafo.Fusion
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.Graph
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.Labels
 import Data.Array.Accelerate.Trafo.Partitioning.ILP.ConstraintLanguage (Constraint (..))
@@ -270,6 +271,59 @@ instance SetOpIndices NativeOp where
   getOpLoopDirections NFold1 _ (_ :>: IdxArgIdx _ i :>: _)
     | _ `TupRpair` TupRsingle var' <- i = [(varIdx var', LoopMonotone)]
   getOpLoopDirections _ _ _ = []
+
+instance FusionOp NativeOp where
+  fusionOp NGenerate (_ :>: output :>: ArgsNil) = do
+    dir <- freshDir
+    outputFusible dir output
+  fusionOp NMap (_ :>: input :>: output :>: ArgsNil) = do
+    dir <- freshDir
+    inputFusible dir input
+    outputFusible dir output
+  fusionOp (NScan d) (_ :>: _ :>: input :>: output :>: ArgsNil) = do
+    dir <- dirConst' d
+    inputFusible dir input
+    outputStrict output
+  fusionOp (NScan1 d) (_ :>: input :>: output :>: ArgsNil) = do
+    dir <- dirConst' d
+    inputFusible dir input
+    outputFusible dir output
+  fusionOp (NScan' d) (_ :>: _ :>: input :>: output :>: outputFold :>: ArgsNil) = do
+    dir <- dirConst' d
+    dirFold <- freshDirManifest
+    inputFusible dir input
+    outputFusible dir output
+    outputFusible dirFold outputFold
+  fusionOp NFold (_ :>: _ :>: input :>: output :>: ArgsNil) = do
+    -- TODO: This does not allow a fold to fuse into a backpermute.
+    -- Previous implementation of fusion did allow this, and set the
+    -- input direction equal to the output direction. That does prevent
+    -- fusion in other cases, and feels like a hack.
+    -- Should we reimplement that, implement these constraints differently,
+    -- or is it ok to not fuse this?
+    -- The reason we need to be careful here, is that the input of the fold
+    -- cannot be made manifest, if the fold only outputs for a few rows of the
+    -- input. Same for fold1.
+    dirIn <- freshDirManifest
+    dirOut <- freshDirManifest
+    inputFusible dirIn input
+    outputFusible dirOut output
+  fusionOp NFold1 (_ :>: input :>: output :>: ArgsNil) = do
+    dirIn <- freshDirManifest
+    dirOut <- freshDirManifest
+    inputFusible dirIn input
+    outputFusible dirOut output
+  fusionOp NPermute (_ :>: _ :>: input :>: ArgsNil) = do
+    dir <- freshDirManifest
+    inputFusible dir input
+  fusionOp NPermute' (_ :>: input :>: ArgsNil) = do
+    dir <- freshDirManifest
+    inputFusible dir input
+  fusionOp NBackpermute (_ :>: input :>: output :>: ArgsNil) = do
+    (dirIn, _) <- freshConstDir
+    dirOut <- freshDir
+    inputFusible dirIn input
+    outputFusible dirOut output
 
 -- TODO: factor out more common parts of mkGraph
 -- TODO: do the TODO's in here, and also do them in the Interpreter
