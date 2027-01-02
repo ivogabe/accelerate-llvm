@@ -1,0 +1,107 @@
+cabal-version:      3.0
+name:               accelerate-llvm-metal
+version:            1.4.0.0
+-- synopsis: description:
+license:            BSD-3-Clause
+license-file:       LICENSE
+author:             Geert Haans
+maintainer:         geert.haans@gmail.com
+-- copyright:
+category:
+    Accelerate, Compilers/Interpreters, Concurrency, Data, Parallelism
+
+build-type:         Simple
+extra-doc-files:    CHANGELOG.md
+-- extra-source-files:
+
+common warnings
+    ghc-options: -Wall
+
+library
+    import:           warnings
+    exposed-modules:
+        Data.Array.Accelerate.LLVM.Metal
+        Data.Array.Accelerate.LLVM.Metal.Operation
+        Data.Array.Accelerate.LLVM.Metal.Foreign
+
+    other-modules:
+        Data.Array.Accelerate.LLVM.Metal.Array.Data
+        Data.Array.Accelerate.LLVM.Metal.Array.Prim
+        Data.Array.Accelerate.LLVM.Metal.Execute
+        Data.Array.Accelerate.LLVM.Metal.Execute.Binding
+        Data.Array.Accelerate.LLVM.Metal.Execute.Environment
+        Data.Array.Accelerate.LLVM.Metal.Execute.Marshal
+        Data.Array.Accelerate.LLVM.Metal.Execute.Par
+        Data.Array.Accelerate.LLVM.Metal.Context
+        Data.Array.Accelerate.LLVM.Metal.Compile.Cache
+        Data.Array.Accelerate.LLVM.Metal.CodeGen
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Base
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Fold
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Loop
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Permute
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Scan
+        Data.Array.Accelerate.LLVM.Metal.CodeGen.Simd
+        Data.Array.Accelerate.LLVM.Metal.Compile
+        Data.Array.Accelerate.LLVM.Metal.Kernel
+        Data.Array.Accelerate.LLVM.Metal.Link
+        Data.Array.Accelerate.LLVM.Metal.Link.Object
+        Data.Array.Accelerate.LLVM.Metal.State
+        Data.Array.Accelerate.LLVM.Metal.Target
+        Data.Array.Accelerate.LLVM.Metal.FFI
+
+    build-depends:
+        unordered-containers ^>=0.2.21,
+        directory ^>=1.3.8.5,
+        pretty ^>=1.1.3.6,
+        formatting ^>=7.2.0,
+        base >=4.18 && <4.19,
+        accelerate ==1.4.*,
+        accelerate-llvm ==1.4.*,
+        async >=2.2 && <2.3,
+        bytestring,
+        containers,
+        deepseq,
+        microlens,
+        microlens-mtl,
+        mtl,
+        primitive,
+        template-haskell,
+        filepath,
+        process,
+        temporary,
+        pretty >= 1.1.3.6,
+        prettyprinter >= 1.7
+
+    c-sources:        cbits/metal_context.m
+    cc-options:       -fobjc-arc
+    frameworks:       Foundation Metal CoreGraphics
+
+    hs-source-dirs:   src
+    default-language: Haskell2010
+
+test-suite nofib-llvm-metal
+  type:                 exitcode-stdio-1.0
+  hs-source-dirs:       test/nofib
+  main-is:              Main.hs
+  other-modules:
+    Data.Array.Accelerate.LLVM.Metal.NoFib.RunQ
+
+  build-depends:
+          base                          >= 4.10
+        , accelerate
+        , accelerate:nofib
+        , accelerate-llvm-metal
+        , tasty
+        , tasty-hunit
+
+  default-language:
+        Haskell2010
+
+  ghc-options:
+        -Wall
+        -O2
+        -threaded
+        -rtsopts
+        -with-rtsopts=-A128M
+        -with-rtsopts=-n4M
+        -with-rtsopts=-N
